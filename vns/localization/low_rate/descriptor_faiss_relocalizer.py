@@ -58,10 +58,16 @@ class DescriptorFaissRelocalizer:
         latency_ms = 1000.0 * (time.perf_counter() - started)
         best = verification.candidates[0] if verification.candidates else None
         confidence = best.confidence if best is not None else 0.0
+        uncertainty_m = best.uncertainty_m if best is not None else None
+        covariance = None
+        if best is not None and isinstance(best.debug, dict):
+            covariance = best.debug.get("covariance")
         return LowRateMeasurement(
             timestamp_s=timestamp_s,
             candidates=verification.candidates,
             confidence=confidence,
+            uncertainty_m=uncertainty_m,
+            covariance=covariance,
             status=verification.status,
             debug=LocalizerDebugInfo(
                 backend=self.name,
@@ -70,6 +76,10 @@ class DescriptorFaissRelocalizer:
                     "retrieval_count": len(matches),
                     "verifier": self.verifier.name,
                     "verification_debug": verification.debug or {},
+                    # Raw FAISS match dicts kept for the pipeline adapter to rebuild
+                    # the GUI candidate markers (raw top-K). In-memory only — the
+                    # adapter consumes these and never serializes them as-is.
+                    "retrieval_matches": list(matches),
                 },
             ),
         )

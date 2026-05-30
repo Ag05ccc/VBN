@@ -134,11 +134,16 @@ def _verified_candidate(
     score: float,
     n_inliers: int,
 ) -> AbsolutePositionCandidate:
+    from vns.localization.low_rate.uncertainty import predict_position_uncertainty
+
     retrieval_confidence = float(candidate.confidence)
     geometric_confidence = min(1.0, max(0.0, score))
     confidence = retrieval_confidence * (0.5 + 0.5 * geometric_confidence)
+    sigma_m, covariance = predict_position_uncertainty(match)
     debug = dict(candidate.debug)
     debug.update({
+        "uncertainty_m": sigma_m,
+        "covariance": covariance,
         "verified_by": "lightglue",
         "retrieval_lat": candidate.lat,
         "retrieval_lon": candidate.lon,
@@ -160,6 +165,7 @@ def _verified_candidate(
         lat=float(match["lat_center"]),
         lon=float(match["lon_center"]),
         confidence=confidence,
+        uncertainty_m=sigma_m,
         debug=debug,
     )
 

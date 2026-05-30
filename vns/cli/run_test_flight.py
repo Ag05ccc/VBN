@@ -116,6 +116,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable dynamic GSD crop scaling in LightGlue matching (off by default; "
         "SuperPoint is already scale-robust on synthetic frames, so this mostly helps real imagery).",
     )
+    parser.add_argument(
+        "--use-fusion",
+        action="store_true",
+        help="Route low-rate fixes through SimpleFusionEstimator (predict on sim motion + "
+        "uncertainty-gated correct). Reported estimate becomes the fused state. Off by default.",
+    )
+    parser.add_argument(
+        "--fusion-gate-k",
+        type=float,
+        default=3.0,
+        help="Innovation gate: reject a fix farther than k*sigma from the predicted prior.",
+    )
+    parser.add_argument(
+        "--low-rate-every-n",
+        type=int,
+        default=1,
+        help="Run the expensive relocalizer ~1/N frames and coast on fusion in between "
+        "(needs --use-fusion). 1 = every frame.",
+    )
+    parser.add_argument(
+        "--low-rate-uncertainty-m",
+        type=float,
+        default=None,
+        help="Also relocalize when the fused uncertainty grows past this many metres.",
+    )
+    parser.add_argument(
+        "--no-low-rate-run-on-loss",
+        action="store_true",
+        help="Do not force a relocalization when the track is lost/rejected.",
+    )
     return parser.parse_args(argv)
 
 
@@ -183,6 +213,11 @@ def main(argv: list[str] | None = None) -> None:
             verify_search_radius_m=args.verify_search_radius,
             verify_max_candidates=args.verify_max_candidates,
             match_gsd=args.match_gsd,
+            use_fusion=args.use_fusion,
+            fusion_gate_k=args.fusion_gate_k,
+            low_rate_every_n=args.low_rate_every_n,
+            low_rate_uncertainty_m=args.low_rate_uncertainty_m,
+            low_rate_run_on_loss=not args.no_low_rate_run_on_loss,
         )
     ).run()
 

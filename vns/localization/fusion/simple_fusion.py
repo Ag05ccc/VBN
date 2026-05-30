@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
-from vns.core.geo import EARTH_RADIUS_M
+from vns.core.geo import EARTH_RADIUS_M, haversine_m
 from vns.localization.fusion.measurements import (
     FusedNavigationState,
     HighRateMeasurement,
@@ -66,7 +66,9 @@ class SimpleFusionEstimator:
         )
         return self._state
 
-    def correct(self, measurement: LowRateMeasurement) -> FusedNavigationState:
+    def correct(
+        self, measurement: LowRateMeasurement, *, gate_k: float | None = None
+    ) -> FusedNavigationState:
         candidate = measurement.best
         if not measurement.accepted or candidate is None:
             self._state = replace(
@@ -79,6 +81,24 @@ class SimpleFusionEstimator:
         uncertainty = measurement.uncertainty_m
         if uncertainty is None:
             uncertainty = candidate.uncertainty_m
+
+        # Innovation gate: reject a fix that disagrees with the predicted prior by
+        # more than gate_k * sigma — an outlier the filter should not snap to.
+        # gate_k=None disables it (back-compat: hard-snap as before).
+        if (
+            gate_k is not None
+            and self._state.has_position
+            and uncertainty
+            and uncertainty > 0
+        ):
+            innovation_m = haversine_m(self._state.lat, self._state.lon, candidate.lat, candidate.lon)
+            if innovation_m > gate_k * uncertainty:
+                self._state = replace(
+                    self._state,
+                    timestamp_s=measurement.timestamp_s,
+                    status="rejected_outlier",
+                )
+                return self._state
 
         self._state = replace(
             self._state,

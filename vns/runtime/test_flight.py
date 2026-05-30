@@ -5,8 +5,9 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -75,6 +76,17 @@ class TestFlightOptions:
     verify_max_candidates: int = 5
     # Resample the map crop to the camera GSD before LightGlue matching (opt-in).
     match_gsd: bool = False
+    # Route low-rate fixes through SimpleFusionEstimator (predict on sim motion,
+    # correct with uncertainty-gated low-rate). Default OFF -> byte-identical to the
+    # raw matcher output; ON -> reported estimate is the fused state (A/B).
+    use_fusion: bool = False
+    fusion_gate_k: float = 3.0
+    # Low-rate scheduler (requires use_fusion to coast between fixes). every_n=1
+    # reproduces every-frame; >1 runs the expensive relocalizer ~1/N frames and
+    # coasts on dead-reckoning in between, plus start/loss/uncertainty triggers.
+    low_rate_every_n: int = 1
+    low_rate_uncertainty_m: float | None = None
+    low_rate_run_on_loss: bool = True
     use_gpu: bool = True
     include_frames: bool = False
     include_match_debug: bool = False
@@ -207,24 +219,196 @@ class TestFlightRunner:
             top_k=self._top_k(),
         )
 
+        fusion = self._make_fusion(trajectory[0]) if (self.options.use_fusion and trajectory) else None
+        # Scheduler needs fusion to coast between fixes; without it, run every frame.
+        scheduler = (
+            self._make_scheduler()
+            if (fusion is not None and self.options.low_rate_every_n > 1)
+            else None
+        )
+        last_status: str | None = None
+
         for i, state in enumerate(trajectory):
-            output = match_frame(
-                state=state,
-                frame_index=i,
-                previous_state=trajectory[i - 1] if i > 0 else None,
-                camera=self.camera,
-                mosaic=self.mosaic,
-                matchers=self.matcher_bundle,
-                gate=self.gate,
-                options=frame_options,
-                match_state=match_state,
+            prev = trajectory[i - 1] if i > 0 else None
+            run_low_rate, reason = True, "every_frame"
+            if scheduler is not None:
+                run_low_rate, reason = scheduler.should_run(i, state.t_sec, fusion.state, last_status)
+
+            if run_low_rate:
+                output = match_frame(
+                    state=state,
+                    frame_index=i,
+                    previous_state=prev,
+                    camera=self.camera,
+                    mosaic=self.mosaic,
+                    matchers=self.matcher_bundle,
+                    gate=self.gate,
+                    options=frame_options,
+                    match_state=match_state,
+                )
+                event = self._event_from_output(
+                    output, state=state, frame_index=i, total_frames=len(trajectory)
+                )
+                if fusion is not None:
+                    event = self._apply_fusion(fusion, event, state, prev)
+                if scheduler is not None:
+                    event = replace(event, schedule_reason=reason)
+                    scheduler.mark_ran(i, state.t_sec)
+            else:
+                # Skip the expensive matcher; coast on dead-reckoning.
+                self._dead_reckon(fusion, state, prev)
+                event = self._coast_event(fusion, state, i, len(trajectory), reason)
+
+            last_status = event.status
+            yield event
+
+    def _dead_reckon(self, fusion: Any, state: Any, prev_state: Any) -> None:
+        """High-rate predict: perfect dead-reckon between consecutive true positions."""
+        if prev_state is None:
+            return
+        from vns.core.geo import EARTH_RADIUS_M
+        from vns.localization.fusion.measurements import HighRateMeasurement
+
+        dlat = math.radians(float(state.lat) - float(prev_state.lat))
+        dlon = math.radians(float(state.lon) - float(prev_state.lon))
+        fusion.predict(
+            HighRateMeasurement(
+                timestamp_s=float(state.t_sec),
+                delta_north_m=dlat * EARTH_RADIUS_M,
+                delta_east_m=dlon * EARTH_RADIUS_M * math.cos(math.radians(float(state.lat))),
+                confidence=1.0,
+                status="accepted",
             )
-            yield self._event_from_output(
-                output,
-                state=state,
-                frame_index=i,
-                total_frames=len(trajectory),
+        )
+
+    def _make_scheduler(self) -> Any:
+        from vns.localization.scheduler import LowRateScheduleOptions, LowRateScheduler
+
+        return LowRateScheduler(
+            LowRateScheduleOptions(
+                every_n_frames=self.options.low_rate_every_n,
+                uncertainty_trigger_m=self.options.low_rate_uncertainty_m,
+                run_on_loss=self.options.low_rate_run_on_loss,
+                run_at_start=True,
             )
+        )
+
+    def _coast_event(
+        self, fusion: Any, state: Any, frame_index: int, total_frames: int, reason: str
+    ) -> TestFlightEvent:
+        """Synthesize the one event for a frame where the expensive relocalizer was
+        SKIPPED — the fused state coasts on dead-reckoning."""
+        from vns.core.geo import haversine_m
+
+        fused = fusion.state
+        est = None
+        err = None
+        est_footprint = None
+        if fused.has_position:
+            est = PositionEstimate(lat=float(fused.lat), lon=float(fused.lon))
+            err = haversine_m(float(state.lat), float(state.lon), float(fused.lat), float(fused.lon))
+            est_footprint = camera_footprint_polygon(
+                lat=float(fused.lat),
+                lon=float(fused.lon),
+                alt_m=float(state.alt_m),
+                fov_deg=self.options.fov_deg,
+                heading_deg=float(state.heading_deg),
+            )
+        return TestFlightEvent(
+            frame_index=frame_index,
+            total_frames=total_frames,
+            t_sec=float(state.t_sec),
+            matcher=self.matcher_bundle.mode,
+            status="coast_predicted",
+            true_position=PositionEstimate(
+                lat=float(state.lat),
+                lon=float(state.lon),
+                alt_m=float(state.alt_m),
+                heading_deg=float(state.heading_deg),
+            ),
+            estimated_position=est,
+            footprint=camera_footprint_polygon(
+                lat=float(state.lat),
+                lon=float(state.lon),
+                alt_m=float(state.alt_m),
+                fov_deg=self.options.fov_deg,
+                heading_deg=float(state.heading_deg),
+            ),
+            estimated_footprint=est_footprint,
+            error_m=err,
+            candidates=[],
+            zoom=int(self.mosaic.zoom) if getattr(self.mosaic, "zoom", None) is not None else None,
+            uncertainty_m=fused.uncertainty_m,
+            low_rate_ran=False,
+            schedule_reason=reason,
+        )
+
+    def _make_fusion(self, first_state: Any) -> Any:
+        """Seed one SimpleFusionEstimator from the first true state (sim convenience)."""
+        from vns.localization.fusion.measurements import FusedNavigationState
+        from vns.localization.fusion.simple_fusion import SimpleFusionEstimator
+
+        return SimpleFusionEstimator(
+            FusedNavigationState(
+                timestamp_s=float(first_state.t_sec),
+                lat=float(first_state.lat),
+                lon=float(first_state.lon),
+                alt_m=float(first_state.alt_m),
+                heading_deg=float(first_state.heading_deg),
+                status="seeded",
+                source="seed",
+            )
+        )
+
+    def _apply_fusion(
+        self, fusion: Any, event: TestFlightEvent, state: Any, prev_state: Any
+    ) -> TestFlightEvent:
+        """Fuse the raw frame fix into the running state and override the reported
+        estimate (lat/lon/error/uncertainty/status). Candidates, footprint and
+        matcher_debug stay RAW so Atlas overlays are unchanged."""
+        from dataclasses import replace as _replace
+
+        from vns.core.geo import haversine_m
+        from vns.localization.fusion.measurements import (
+            AbsolutePositionCandidate,
+            LowRateMeasurement,
+        )
+
+        self._dead_reckon(fusion, state, prev_state)
+
+        # Low-rate: the verified fix (accepted) or a held measurement.
+        if event.estimated_position is not None:
+            candidate = AbsolutePositionCandidate(
+                lat=float(event.estimated_position.lat),
+                lon=float(event.estimated_position.lon),
+                uncertainty_m=event.uncertainty_m,
+                confidence=1.0,
+            )
+            low_rate = LowRateMeasurement(
+                timestamp_s=float(state.t_sec),
+                candidates=(candidate,),
+                uncertainty_m=event.uncertainty_m,
+                status="accepted",
+            )
+        else:
+            low_rate = LowRateMeasurement(
+                timestamp_s=float(state.t_sec), status=event.status or "held"
+            )
+        fusion.correct(low_rate, gate_k=self.options.fusion_gate_k)
+
+        fused = fusion.state
+        if not fused.has_position:
+            return event
+        error_m = haversine_m(
+            float(event.true_position.lat), float(event.true_position.lon), fused.lat, fused.lon
+        )
+        return _replace(
+            event,
+            estimated_position=PositionEstimate(lat=float(fused.lat), lon=float(fused.lon)),
+            error_m=error_m,
+            uncertainty_m=fused.uncertainty_m,
+            status=fused.status,
+        )
 
     def run(self) -> TestFlightRunResult:
         started = time.perf_counter()
@@ -462,6 +646,7 @@ class TestFlightRunner:
             camera_frame_format=frame_format,
             matcher_debug=matcher_debug,
             zoom=int(self.mosaic.zoom) if getattr(self.mosaic, "zoom", None) is not None else None,
+            uncertainty_m=(output.best.get("uncertainty_m") if isinstance(output.best, dict) else None),
         )
 
 

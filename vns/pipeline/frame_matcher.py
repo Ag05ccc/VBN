@@ -262,81 +262,64 @@ def _match_faiss(
     options: FrameMatchOptions,
     **_: Any,
 ) -> MatchResult:
-    emb = matchers.extractor.extract_one(frame)
-    matches = matchers.faiss_idx.query(emb, top_k=options.top_k)
+    """Single FAISS path: drive the relocalizer's localize() (retrieval + optional
+    verify) and adapt its LowRateMeasurement back into the runtime MatchResult the
+    GUI + benchmark consume.
 
-    # Second stage: geometric verification + sub-tile refinement.
-    # FAISS gives coarse tile-center candidates; the verifier rejects weak ones
-    # and refines the accepted one to a continuous position. The raw top-K are
-    # still returned as candidates (the coarse retrieval shown in the GUI).
-    if matchers.verifier is not None and matches:
-        gate_radius = gate.gate_radius_m(state.t_sec) if gate is not None else None
-        return _verify_faiss_candidates(
-            frame=frame,
-            state=state,
-            matches=matches,
-            verifier=matchers.verifier,
-            gate_radius=gate_radius,
-        )
-
-    if gate is not None:
-        best, _, status = gate.filter(matches, t_sec=state.t_sec)
-        gate_radius = gate.gate_radius_m(state.t_sec)
-    else:
-        best = matches[0] if matches else None
-        status = "accepted" if best is not None else "held_no_match"
-        gate_radius = None
-
-    if best is None:
-        return MatchResult.held(status, matches, gate_radius)
-    return MatchResult.accepted(best, matches, gate_radius)
-
-
-def _verify_faiss_candidates(
-    *,
-    frame: Any,
-    state: Any,
-    matches: list[dict],
-    verifier: Any,
-    gate_radius: float | None,
-) -> MatchResult:
+    Because the relocalizer holds the SAME faiss_idx + extractor (and the SAME
+    verifier), the raw top-K and the verified/refined winner are identical to the
+    previous inline path — this is a pure path-unification, not a behavior change.
+    Raw FAISS top-K stay as MatchResult.candidates (coarse retrieval markers); the
+    verified winner becomes 'best' (sub-tile lat/lon). The no-verifier path keeps
+    the spatial gate selecting from the raw top-K, unchanged.
+    """
     from vns.localization.fusion.measurements import FusedNavigationState
 
-    candidates = tuple(_faiss_match_to_candidate(match) for match in matches)
+    relocalizer = matchers.relocalizer
+    if relocalizer is None:
+        # Lazy fallback (e.g. unit tests that build a bundle without a relocalizer).
+        from vns.localization.low_rate.descriptor_faiss_relocalizer import DescriptorFaissRelocalizer
+
+        relocalizer = DescriptorFaissRelocalizer(
+            matchers.extractor, matchers.faiss_idx, verifier=matchers.verifier
+        )
+    relocalizer.top_k = options.top_k  # runtime retrieval depth
+
     prior_state = FusedNavigationState(
         timestamp_s=float(state.t_sec),
         alt_m=float(state.alt_m),
         heading_deg=float(state.heading_deg),
     )
-    result = verifier.verify(
-        frame,
-        candidates,
-        timestamp_s=float(state.t_sec),
-        prior_state=prior_state,
-    )
-    debug = {
-        "type": "faiss_verify",
-        "verifier": getattr(verifier, "name", "verifier"),
-        "verification": result.debug or {},
-    }
-    if result.status != "accepted" or not result.candidates:
-        return MatchResult.held(result.status or "held_verifier", matches, gate_radius, debug=debug)
+    measurement = relocalizer.localize(frame, timestamp_s=float(state.t_sec), prior_state=prior_state)
+    details = measurement.debug.details if measurement.debug is not None else {}
+    raw_matches = list(details.get("retrieval_matches", []))
+    gate_radius = gate.gate_radius_m(state.t_sec) if gate is not None else None
 
-    refined = _refined_match_from_candidate(result.candidates[0])
-    return MatchResult.accepted(refined, matches, gate_radius, debug=debug)
+    if matchers.verifier is not None:
+        # Verify path: the relocalizer ran the LightGlue verifier. Mirror the old
+        # MatchResult shape exactly (debug.type == 'faiss_verify' + verification).
+        debug = {
+            "type": "faiss_verify",
+            "verifier": getattr(matchers.verifier, "name", "verifier"),
+            "verification": details.get("verification_debug") or {},
+        }
+        if not measurement.accepted or measurement.best is None:
+            return MatchResult.held(
+                measurement.status or "held_verifier", raw_matches, gate_radius, debug=debug
+            )
+        refined = _refined_match_from_candidate(measurement.best)
+        return MatchResult.accepted(refined, raw_matches, gate_radius, debug=debug)
 
+    # No-verifier path: spatial gate selects 'best' from the raw FAISS top-K.
+    if gate is not None:
+        best, _, status = gate.filter(raw_matches, t_sec=state.t_sec)
+    else:
+        best = raw_matches[0] if raw_matches else None
+        status = "accepted" if best is not None else "held_no_match"
 
-def _faiss_match_to_candidate(match: dict) -> Any:
-    from vns.localization.fusion.measurements import AbsolutePositionCandidate
-
-    distance = float(match.get("distance", 0.0))
-    return AbsolutePositionCandidate(
-        lat=float(match["lat_center"]),
-        lon=float(match["lon_center"]),
-        confidence=1.0 / (1.0 + max(0.0, distance)),
-        source_id=match.get("tile_id"),
-        debug={"rank": int(match.get("rank", 0)), "distance": distance},
-    )
+    if best is None:
+        return MatchResult.held(status, raw_matches, gate_radius)
+    return MatchResult.accepted(best, raw_matches, gate_radius)
 
 
 def _refined_match_from_candidate(candidate: Any) -> dict:
@@ -360,6 +343,8 @@ def _refined_match_from_candidate(candidate: Any) -> dict:
         }
     match["lat_center"] = float(candidate.lat)
     match["lon_center"] = float(candidate.lon)
+    if candidate.uncertainty_m is not None:
+        match["uncertainty_m"] = float(candidate.uncertainty_m)
     match.setdefault("distance", 1.0 - float(match.get("score", 0.0)))
     if candidate.source_id is not None:
         match["tile_id"] = candidate.source_id

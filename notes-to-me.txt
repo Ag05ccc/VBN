@@ -65,3 +65,12 @@ Ayrıca görsel olarak manual test yaptığım zaman modülün uçtan uça düzg
 
 SON SORULACAK
 Mevcut durumu kaydet. Sıradaki adım ne olmalı, en son planımız neydi nerede kaldık ? Bu modül bitti diyebilir miyiz ? Testler makul ve başarılı sonuç elde ettik. Kamera gerçek seneryoda bu kadar benzer olmayacak farkındayım, o sonraki aşamada önce yapıyı tam kuralım. 
+
+Milestones
+    - Low_rate modüle geliştirme
+    - High_rate modül geliştirme 
+    - Fusion modülü ve test işlemleri
+    - Ardupilot/PX4 entegrasyonu
+    - Ardupilot SITL üzerinden uçuş ve uçtan-uça SITL testleri
+    - Gerçekci kamera görüntüsü ile tam bir test/benchmark yapmak. Eksiklikleri belirleyip gerekli düzenlemeleri yapmak
+    - Gerçekci görüntü ile test sonrası Filtreleme, validation, score vs. gibi sub-modules geliştirme.

@@ -282,3 +282,34 @@ def test_lightglue_verifier_holds_when_geometry_is_weak() -> None:
     assert result.candidates == ()
     assert result.debug is not None
     assert result.debug["accepted"] == 0
+
+
+def test_fusion_innovation_gate_rejects_outlier() -> None:
+    fusion = SimpleFusionEstimator(
+        FusedNavigationState(timestamp_s=0.0, lat=39.5, lon=31.0, status="seeded")
+    )
+    # A good fix close to the prior, tight uncertainty -> accepted (corrected).
+    good = LowRateMeasurement(
+        timestamp_s=1.0,
+        candidates=(AbsolutePositionCandidate(lat=39.5001, lon=31.0001, uncertainty_m=5.0, confidence=1.0),),
+        uncertainty_m=5.0,
+        status="accepted",
+    )
+    assert fusion.correct(good, gate_k=3.0).status == "corrected"
+
+    # An outlier ~133 m away with tight 5 m uncertainty: innovation 133 > 3*5 -> rejected.
+    outlier = LowRateMeasurement(
+        timestamp_s=2.0,
+        candidates=(AbsolutePositionCandidate(lat=39.5013, lon=31.0, uncertainty_m=5.0, confidence=1.0),),
+        uncertainty_m=5.0,
+        status="accepted",
+    )
+    s2 = fusion.correct(outlier, gate_k=3.0)
+    assert s2.status == "rejected_outlier"
+    # Position did NOT jump to the outlier — it held near the good fix.
+    assert haversine_m(s2.lat, s2.lon, 39.5001, 31.0001) < 5.0
+
+    # Without the gate (gate_k=None) the same outlier IS accepted (back-compat).
+    s3 = fusion.correct(outlier, gate_k=None)
+    assert s3.status == "corrected"
+    assert abs(s3.lat - 39.5013) < 1e-6

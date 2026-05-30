@@ -181,6 +181,18 @@ def flight_metrics(
             "false_commit_rate": (false_locks / accepted_frames) if accepted_frames > 0 else None,
         }
     )
+
+    # Uncertainty calibration over accepted frames that carry a predicted sigma.
+    from vns.evaluation.calibration import calibration_metrics
+
+    pairs = [
+        (float(e.uncertainty_m), float(e.error_m))
+        for e in events
+        if getattr(e, "uncertainty_m", None)
+        and getattr(e, "error_m", None) is not None
+        and getattr(e, "estimated_position", None) is not None
+    ]
+    metrics["calibration"] = calibration_metrics(pairs)
     return metrics
 
 
@@ -299,6 +311,7 @@ def run_flight_compare_benchmark(
             "verify_held_rate": verify_metrics.get("held_rate"),
             "raw_false_lock_rate": raw_metrics.get("false_lock_rate"),
             "evaluated_frames": verify_metrics.get("evaluated_frames"),
+            "calibration": verify_metrics.get("calibration"),
             "delta": _delta(verify_metrics, raw_metrics),
         }
 

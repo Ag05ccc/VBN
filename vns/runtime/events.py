@@ -66,6 +66,13 @@ class TestFlightEvent:
     # Slippy-map zoom of the tile mosaic; lets the viewer draw each candidate's
     # full tile footprint (candidate lat/lon are tile centers at this zoom).
     zoom: int | None = None
+    # Predicted 1-sigma position uncertainty (metres) of the accepted fix, from
+    # the geometric match evidence. None on held/skipped frames.
+    uncertainty_m: float | None = None
+    # Low-rate scheduler bookkeeping: did the expensive relocalizer run this frame,
+    # and why (start/periodic/track_lost/uncertainty/coast). Defaults mean "ran".
+    low_rate_ran: bool = True
+    schedule_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +94,9 @@ class TestFlightEvent:
             "camera_frame_format": self.camera_frame_format,
             "matcher_debug": self.matcher_debug,
             "zoom": self.zoom,
+            "uncertainty_m": self.uncertainty_m,
+            "low_rate_ran": self.low_rate_ran,
+            "schedule_reason": self.schedule_reason,
         }
 
 

@@ -2098,6 +2098,54 @@ wired; (4) the tail outliers; (5) synthetic->real gap. User's stated next phase:
 "build the structure fully" (architecture) before chasing real-camera realism. So
 next = Tier-1 architecture completion (unify path -> uncertainty -> fusion -> scheduler).
 
+## Tier-1 Architecture Completion 2026-05-30 — low_rate is now the real 3-layer module
+
+All 5 Tier-1 phases implemented + verified against a golden event-stream oracle.
+**225 tests pass.** Each phase was contract-safe (additive event fields, no numpy in
+JSON, default-off flags reproduce prior behaviour byte-for-byte).
+
+- **Phase 0** — captured golden oracle (sivri1 + sweep-6 jsonl) as the regression diff.
+- **Phase 1 — path unification.** Runtime drives a single `relocalizer.localize()`
+  (`DescriptorFaissRelocalizer`, cached on `MatcherBundle.relocalizer`); a pipeline
+  adapter in `frame_matcher._match_faiss` rebuilds the old `FrameMatchOutput`. Raw
+  FAISS top-K stashed in `LowRateMeasurement.debug.details['retrieval_matches']`.
+  Dead `_verify_faiss_candidates`/`_faiss_match_to_candidate` removed. **Verified
+  IDENTICAL: sivri1 0/21 frame diff, sweep-6 held+135 m outlier reproduced exactly.**
+- **Phase 2 — uncertainty.** New `vns/localization/low_rate/uncertainty.py`:
+  `predict_position_uncertainty(match)` = `BASE_PX/sqrt(n_inliers) * gsd / gsd_scale`,
+  isotropic covariance. Populated on the candidate + `LowRateMeasurement`; surfaced
+  as additive `event.uncertainty_m`. New `vns/evaluation/calibration.py` (mean_z2,
+  coverage, Spearman) wired into `flight_compare` per_route. Result: **mean_z2 1.95,
+  coverage ~nominal (size is right) BUT Spearman −0.4 (ranking weak — synthetic
+  same-mosaic error variance too low; constants un-tuned, dataset-conditional).**
+- **Phase 3 — fusion.** `SimpleFusionEstimator.correct(gate_k=)` got an
+  uncertainty-driven innovation gate (reject if `haversine(prior,fix) > k*sigma`).
+  `TestFlightOptions.use_fusion` (default OFF) wires predict(sim dead-reckon)+correct
+  in `test_flight.iter_events`; reported estimate = fused state, `error_m` recomputed.
+  **Verified: the 135.7 m sweep-6 outlier (frame 37) is REJECTED -> max_error
+  135.74 -> 6.26 m; default off byte-identical.** CLI `--use-fusion --fusion-gate-k`.
+- **Phase 4 — scheduler.** New `vns/localization/scheduler.py` (pure `should_run`:
+  start/periodic-every-N/track_lost/uncertainty triggers). `iter_events` skips the
+  matcher on coast frames and synthesizes a `coast_predicted` event from
+  `fusion.predict`. Additive `event.low_rate_ran`/`schedule_reason`. **Verified
+  sweep-1 every_n=5: matcher ran 22% of frames, cep90 4.37 m (~= 4.60 baseline),
+  0 estimate gaps.** CLI `--low-rate-every-n --low-rate-uncertainty-m`.
+
+**Decisions used (defaults from the plan):** use_fusion default OFF (permanent A/B);
+held -> None preserved when fusion off; isotropic sigma first; gate = k*sigma (k=3);
+fusion on faiss+verify path; every_n=1 default; predict left as perfect sim dead-reckon
+(uncertainty inflation during coast NOT yet added -> the uncertainty trigger only fires
+if a fix already reports a large sigma; fine for periodic+loss triggers).
+
+**Known limits / next (deferred to tuning, per user):** (1) uncertainty ranking
+(Spearman) needs real imagery or noise to validate; constants un-tuned. (2) The
+parameter "outlier tuning" (`verify_max_candidates` 5->10, tighter min_score) still
+pending — fusion already neutralizes the 135 m case, so lower priority. (3) Fusion +
+scheduler wired into `iter_events` only; `pipeline/localization_loop.py` left as legacy
+(no divergence while fusion default-off). (4) `predict` could inflate uncertainty during
+coast to drive the uncertainty trigger. (5) Atlas viewer must be RESTARTED to use the new
+runtime (events are additive so the old viewer won't break, just won't show new fields).
+
 ## Resume Command
 
 When continuing, start with:

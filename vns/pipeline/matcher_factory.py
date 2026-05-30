@@ -66,6 +66,9 @@ class MatcherBundle:
     # Optional low-rate candidate verifier (e.g. LightGlueVerifier). When set on
     # a FAISS bundle, retrieved candidates are geometrically verified/refined.
     verifier: Any = None
+    # Unified low-rate relocalizer (DescriptorFaissRelocalizer). The single real
+    # path the FAISS runtime drives: retrieval + optional verify -> LowRateMeasurement.
+    relocalizer: Any = None
 
 
 def build_matcher_bundle(
@@ -248,6 +251,13 @@ def _build_faiss_matcher(
     if options.lightglue_verify:
         lightglue_matcher, verifier = _build_lightglue_verifier(cfg, mosaic, options)
 
+    # Build the relocalizer ONCE (models already loaded above) so the runtime
+    # drives a single localize() path. top_k is overridden per-frame from the
+    # runtime FrameMatchOptions, so the build-time value is only a fallback.
+    from vns.localization.low_rate.descriptor_faiss_relocalizer import DescriptorFaissRelocalizer
+
+    relocalizer = DescriptorFaissRelocalizer(extractor, faiss_idx, verifier=verifier, top_k=10)
+
     return MatcherBundle(
         mode="faiss",
         faiss_idx=faiss_idx,
@@ -255,6 +265,7 @@ def _build_faiss_matcher(
         crop_meta=crop_meta,
         lightglue_matcher=lightglue_matcher,
         verifier=verifier,
+        relocalizer=relocalizer,
     )
 
 
