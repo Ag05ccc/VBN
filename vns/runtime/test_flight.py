@@ -99,6 +99,26 @@ class TestFlightOptions:
     route_bounds_margin_deg: float = 0.01
     route_until_complete: bool = False
     duration_margin: float = 1.3
+    # --- Track-A runtime wiring (ALL default-OFF -> default run is byte-identical
+    # to the frozen golden oracle; each flag gates a previously-unwired module) ---
+    # M6: route per-pose frame production through MapSynthFrameSource and apply
+    # opt-in sensor realism (Gaussian noise + motion blur). OFF -> frame_source is
+    # NOT passed to match_frame, so the exact old camera.render path runs.
+    camera_realism: bool = False
+    realism_seed: int | None = 0
+    gaussian_sigma: float | None = 5.0
+    motion_blur: bool = True
+    # M4-send: marshal each event's estimate to a MAVLink GPS_INPUT and hand it to
+    # an AutopilotAdapter. The adapter is built but NEVER connect()ed here, so
+    # send() is a safe no-op (returns None) until a live link is wired in phase 2.
+    autopilot_inject: bool = False
+    autopilot_device: str = "udp:127.0.0.1:14550"
+    # M2: drive fusion.predict() in the coast branch from a real frame-to-frame
+    # VisualFrameTracker measurement instead of the perfect-GT dead-reckon delta.
+    # Only exercised with high_rate ON + use_fusion + low_rate_every_n>1 (the coast
+    # branch only runs when the low-rate scheduler skips a frame).
+    high_rate: bool = False
+    high_rate_gsd_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -194,6 +214,78 @@ class TestFlightRunner:
             ),
         )
         self.gate = self._build_gate()
+        # --- Track-A wiring: build the (default-OFF) collaborators. None of these
+        # change the default path; they are only consulted when their flag is ON. ---
+        self.frame_source = self._build_frame_source()  # M6 (passed only when camera_realism)
+        self.autopilot = self._build_autopilot()        # M4-send (built, never connected)
+        self.high_rate = self._build_high_rate()        # M2 (None unless high_rate ON)
+
+    def _build_frame_source(self) -> Any:
+        """M6: a MapSynthFrameSource over the SAME mosaic+camera. With realism OFF
+        its synthesis is None, so get_frame() is byte-identical to camera.render();
+        the runtime still passes frame_source=None in that case for full identity."""
+        from vns.simulation.frame_source import MapSynthFrameSource
+
+        synthesis = None
+        if self.options.camera_realism:
+            synthesis = self._build_synthesis_factory()
+        return MapSynthFrameSource(self.mosaic, self.camera, synthesis=synthesis)
+
+    def _build_synthesis_factory(self) -> Any:
+        """Return a per-pose synthesis factory (velocity-aware motion blur) built
+        from the camera_realism options. ``MapSynthFrameSource`` calls it as
+        ``pose -> CameraSynthesis`` so blur tracks each pose's instantaneous
+        velocity; Gaussian noise is decorrelated by the shared seed."""
+        from vns.simulation.camera_synthesis import make_synthesis_for_state
+
+        opts = self.options
+        gsd_m = float(opts.high_rate_gsd_m) if opts.high_rate_gsd_m else float(self.mosaic.gsd_m)
+        dt = float(opts.dt) if opts.motion_blur else None
+
+        def factory(pose: Any) -> Any:
+            return make_synthesis_for_state(
+                pose,
+                gsd_m=gsd_m,
+                dt=dt,
+                gaussian_sigma=opts.gaussian_sigma,
+                motion_blur=opts.motion_blur,
+                seed=opts.realism_seed,
+            )
+
+        return factory
+
+    def _build_autopilot(self) -> Any:
+        """M4-send: build (but do NOT connect) the AutopilotAdapter. send() while
+        disconnected is a safe no-op, so a per-frame inject hook is cheap even with
+        no live link. Only built when autopilot_inject is ON."""
+        if not self.options.autopilot_inject:
+            return None
+        from vns.communication.autopilot_adapter import AutopilotAdapter, ConnectionConfig
+
+        return AutopilotAdapter(
+            ConnectionConfig(device=self.options.autopilot_device, raise_if_disconnected=False)
+        )
+
+    def _build_high_rate(self) -> Any:
+        """M2: build the frame-to-frame VisualFrameTracker. Reuses an existing
+        bundle patch extractor when one is present (patch/faiss modes); otherwise
+        falls back to the tracker's lazy default backbone. Only built when ON."""
+        if not self.options.high_rate:
+            return None
+        from vns.localization.high_rate.visual_frame_tracker import (
+            _DEFAULT_EXTRACTOR,
+            VisualFrameTracker,
+        )
+
+        extractor = (
+            self.matcher_bundle.patch_extractor
+            or self.matcher_bundle.extractor
+            or _DEFAULT_EXTRACTOR
+        )
+        gsd_m = float(self.options.high_rate_gsd_m) if self.options.high_rate_gsd_m else float(
+            self.mosaic.gsd_m
+        )
+        return VisualFrameTracker(extractor, gsd_m=gsd_m)
 
     def iter_events(self) -> Iterable[TestFlightEvent]:
         """Yield one runtime event per simulated camera frame."""
@@ -220,6 +312,9 @@ class TestFlightRunner:
         )
 
         fusion = self._make_fusion(trajectory[0]) if (self.options.use_fusion and trajectory) else None
+        # M2: seed the high-rate tracker from the fused state (heading) once fusion exists.
+        if self.high_rate is not None and fusion is not None:
+            self.high_rate.reset(fusion.state)
         # Scheduler needs fusion to coast between fixes; without it, run every frame.
         scheduler = (
             self._make_scheduler()
@@ -245,6 +340,9 @@ class TestFlightRunner:
                     gate=self.gate,
                     options=frame_options,
                     match_state=match_state,
+                    # M6: route frame production through the realism source ONLY when
+                    # camera_realism is ON. OFF -> None -> the frozen camera.render path.
+                    frame_source=(self.frame_source if self.options.camera_realism else None),
                 )
                 event = self._event_from_output(
                     output, state=state, frame_index=i, total_frames=len(trajectory)
@@ -260,10 +358,42 @@ class TestFlightRunner:
                 event = self._coast_event(fusion, state, i, len(trajectory), reason)
 
             last_status = event.status
+            # M4-send: marshal the reported estimate to a GPS_INPUT and hand it to
+            # the adapter. Disconnected -> safe no-op (returns None). Gated on flag.
+            if self.autopilot is not None:
+                self._inject_autopilot(event, fusion)
             yield event
 
+    def _inject_autopilot(self, event: TestFlightEvent, fusion: Any) -> None:
+        """M4-send: build a gps_injection AutopilotCommand from this event's estimate
+        and send it. The adapter is never connect()ed here, so send() is a no-op that
+        returns None (sent_count stays 0). Frames with no estimate are skipped."""
+        if event.estimated_position is None:
+            return
+        from vns.communication.messages import AutopilotCommand, LocalizerEstimate
+
+        estimate = LocalizerEstimate(
+            t_sec=float(event.t_sec),
+            lat=float(event.estimated_position.lat),
+            lon=float(event.estimated_position.lon),
+            error_m=event.error_m,
+            confidence=event.uncertainty_m,
+            status=event.status,
+        )
+        command = AutopilotCommand.gps_injection(estimate)
+        self.autopilot.send(command, fused_state=fusion.state if fusion is not None else None)
+
     def _dead_reckon(self, fusion: Any, state: Any, prev_state: Any) -> None:
-        """High-rate predict: perfect dead-reckon between consecutive true positions."""
+        """High-rate predict between low-rate fixes.
+
+        Default (high_rate OFF): a perfect dead-reckon from the true GT positions.
+        M2 (high_rate ON): render this pose's frame (the coast branch renders
+        nothing otherwise) and feed the frame-to-frame VisualFrameTracker
+        measurement to ``fusion.predict()`` instead of the GT delta.
+        """
+        if self.high_rate is not None:
+            self._dead_reckon_high_rate(fusion, state)
+            return
         if prev_state is None:
             return
         from vns.core.geo import EARTH_RADIUS_M
@@ -279,6 +409,37 @@ class TestFlightRunner:
                 confidence=1.0,
                 status="accepted",
             )
+        )
+
+    def _dead_reckon_high_rate(self, fusion: Any, state: Any) -> None:
+        """M2: render the frame for this pose (reusing the M6 source / camera) and
+        feed the VisualFrameTracker's frame-to-frame measurement to fusion.predict.
+
+        The tracker advances its own frame history on every call, so the first
+        coast frame after a fix returns 'initializing' (a held predict) and
+        subsequent frames return a real relative-motion measurement."""
+        frame = self._render_for_pose(state)
+        prior = fusion.state if fusion is not None else None
+        measurement = self.high_rate.update(frame, timestamp_s=float(state.t_sec), prior_state=prior)
+        if fusion is not None:
+            fusion.predict(measurement)
+
+    def _render_for_pose(self, state: Any) -> Any:
+        """Render one frame for a pose, via the M6 frame source when realism is ON
+        (so coast frames get the same realism as low-rate frames) or the plain
+        camera render otherwise."""
+        if self.options.camera_realism and self.frame_source is not None:
+            from vns.communication.messages import NavigationState
+
+            return self.frame_source.get_frame(NavigationState.from_sim_state(state))
+        return self.camera.render(
+            self.mosaic,
+            state.lat,
+            state.lon,
+            state.alt_m,
+            state.heading_deg,
+            state.pitch_deg,
+            state.roll_deg,
         )
 
     def _make_scheduler(self) -> Any:
