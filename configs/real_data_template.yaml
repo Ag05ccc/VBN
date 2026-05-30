@@ -1,0 +1,55 @@
+# VNS config TEMPLATE for the Track-B real-data benchmark.
+#
+# Copy this to a per-dataset config (e.g. uav_visloc_03_z15.yaml) and fill in
+# the AOI bbox + paths for the dataset's shipped satellite map.
+#
+# Reference-DB build (ONE time, before --matcher faiss/patch/lightglue):
+#   1. Ingest the dataset's shipped ortho (UAV-VisLoc satelliteNN.tif /
+#      AerialVL small_map GeoTIFF) into a tile DB indexed by GPS, e.g. via
+#      Atlas tiling or by slicing the GeoTIFF into z<zoom> tiles.
+#   2. python -m vns.cli.prepare_dataset --config <this_config>
+#      -> extract_tile_features + build_faiss_index (dataset_preparation).
+#
+# GSD-band caveat (the real-run tuning step, NOT a code blocker):
+#   FAISS/LightGlue only localize when the QUERY GSD lands in the matcher's
+#   working band (z15 sweet spot ~2400 ft per project memory). Real captures
+#   have their own native GSD; choose `tiles.zoom` so the reference GSD is close
+#   to the query GSD, and/or enable match_gsd crop-rescaling at run time. Start
+#   with --matcher template (mosaic only, no index) to sanity-check the pipeline.
+
+area_of_interest:
+  name: "real_data_aoi"          # set per dataset/AOI
+  lat_min: 0.0                   # <-- fill from satellite_coordinates_range.csv
+  lat_max: 0.0                   #     (UAV-VisLoc) or the GeoTIFF bbox
+  lon_min: 0.0
+  lon_max: 0.0
+
+tiles:
+  zoom: 15                       # choose so reference GSD ~ query GSD (see caveat)
+  source: "offline"             # reference map is the dataset's shipped ortho
+  output_dir: "Atlas/data/tiles"
+  image_format: "png"
+
+database:
+  path: "data/datasets/real/tile_db.sqlite"   # <-- reference tile DB for this dataset
+
+features:
+  backbone: "dinov3"
+  model: "dinov3_vitl16_sat493m"
+  descriptor: "vlad"
+  input_size: 256
+  batch_size: 4
+  device: "auto"
+  store_path: "data/datasets/real/features_real.h5"
+
+vlad:
+  clusters: 64
+  codebook_path: "data/vlad/dinov3_sat493m_k64.npy"
+  random_state: 0
+  max_descriptors: 100000
+
+matching:
+  index_type: "flat"
+  top_k: 10
+  index_path: "data/datasets/real/faiss_real.index"
+  metadata_path: "data/datasets/real/faiss_real_metadata.npy"

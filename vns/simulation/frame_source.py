@@ -50,6 +50,7 @@ __all__ = [
     "RecordedPoseSource",
     "MapSynthFrameSource",
     "ExternalFrameSource",
+    "RealImageFrameSource",
     "LiveTelemetryPoseSource",
 ]
 
@@ -384,6 +385,68 @@ class ExternalFrameSource:
         # Force the lazy PIL load so the file handle is released and the image
         # is fully materialised (matchers expect an in-memory frame).
         img.load()
+        if self.synthesis is not None:
+            out = self.synthesis.apply(img)
+            if out is not None:
+                return out
+        return img
+
+
+class RealImageFrameSource:
+    """Serve REAL captured frames keyed by pose (Track-B real-data benchmark).
+
+    A thin sibling of :class:`ExternalFrameSource`: instead of discovering files
+    in a directory, it is handed an explicit, ordered list of image paths (one
+    per ground-truthed pose, in the SAME order the matching ``RecordedPoseSource``
+    yields poses). The *i*-th call to :meth:`get_frame` returns the *i*-th real
+    capture. This is the natural contract for a dataset sequence: the GT poses
+    and the captured frames are paired 1:1 and replayed in lockstep.
+
+    It satisfies the :class:`FrameSource` Protocol (``get_frame(pose) -> Image |
+    None``) so it drops straight into ``match_frame(..., frame_source=...)`` and
+    the proven matcher dispatch -- the frame is a real capture rather than a
+    mosaic crop, everything downstream is unchanged.
+
+    Unreadable / missing files yield ``None`` for that pose (the runner records a
+    skipped frame) rather than aborting the whole sequence.
+
+    Parameters
+    ----------
+    image_paths : ordered image paths, one per pose. Built by the runner from a
+                  :class:`~vns.datasets.base.DatasetSequence`'s frames.
+    synthesis   : optional ``CameraSynthesis`` applied to each loaded frame
+                  (default ``None`` -> frames returned unmodified). Real captures
+                  are already realistic, so this is rarely used.
+    """
+
+    def __init__(self, image_paths: Sequence[str | Path], synthesis=None) -> None:
+        self._paths = [Path(p) for p in image_paths]
+        self.synthesis = synthesis
+        self._cursor = 0
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def reset(self) -> None:
+        """Rewind to the first frame (replay the sequence again)."""
+        self._cursor = 0
+
+    @property
+    def paths(self) -> list[Path]:
+        return list(self._paths)
+
+    def get_frame(self, pose: NavigationState) -> Image.Image | None:
+        if self._cursor >= len(self._paths):
+            return None
+        path = self._paths[self._cursor]
+        self._cursor += 1
+        if not path.exists():
+            return None
+        try:
+            img = Image.open(path).convert("RGB")
+            img.load()
+        except (OSError, ValueError):
+            return None
         if self.synthesis is not None:
             out = self.synthesis.apply(img)
             if out is not None:
