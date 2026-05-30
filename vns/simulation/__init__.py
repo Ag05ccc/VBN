@@ -20,6 +20,12 @@ __all__ = [
     "CameraSynthesis",
     "synthesize_from_pil",
     "make_synthesis_for_state",
+    "PoseSource",
+    "FrameSource",
+    "RecordedPoseSource",
+    "MapSynthFrameSource",
+    "ExternalFrameSource",
+    "LiveTelemetryPoseSource",
 ]
 
 
@@ -87,5 +93,29 @@ def __getattr__(name):
             "CameraSynthesis": CameraSynthesis,
             "synthesize_from_pil": synthesize_from_pil,
             "make_synthesis_for_state": make_synthesis_for_state,
+        }[name]
+    if name in {
+        "PoseSource",
+        "FrameSource",
+        "RecordedPoseSource",
+        "MapSynthFrameSource",
+        "ExternalFrameSource",
+        "LiveTelemetryPoseSource",
+    }:
+        from .frame_source import (
+            ExternalFrameSource,
+            FrameSource,
+            LiveTelemetryPoseSource,
+            MapSynthFrameSource,
+            PoseSource,
+            RecordedPoseSource,
+        )
+        return {
+            "PoseSource": PoseSource,
+            "FrameSource": FrameSource,
+            "RecordedPoseSource": RecordedPoseSource,
+            "MapSynthFrameSource": MapSynthFrameSource,
+            "ExternalFrameSource": ExternalFrameSource,
+            "LiveTelemetryPoseSource": LiveTelemetryPoseSource,
         }[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
