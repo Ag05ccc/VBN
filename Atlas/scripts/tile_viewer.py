@@ -909,6 +909,49 @@ def _map_defaults(db_path: str) -> dict[str, Any]:
     }
 
 
+def _nav_bar_html(active: str) -> str:
+    """Shared top navigation bar across all Atlas pages.
+
+    Returns a self-contained horizontal nav strip (inline styles only, so it is
+    safe to embed in f-strings, .format() and .replace() templates alike). The
+    link whose key matches ``active`` is highlighted. ``active`` values:
+    "map", "tests", "backend" (or "" / unknown for no highlight).
+    """
+    links = (
+        ("map", "/", "Map"),
+        ("tests", "/tests", "Test Dashboard"),
+        ("backend", "/backend", "Backend Monitor"),
+    )
+    bar_style = (
+        "display:flex;align-items:center;gap:4px;height:34px;padding:0 12px;"
+        "background:#08121a;border-bottom:1px solid #16303d;font-size:12px;"
+        "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;"
+        "position:relative;z-index:1200;"
+    )
+    brand_style = (
+        "color:#00e5ff;font-weight:bold;letter-spacing:0.5px;margin-right:14px;"
+        "text-transform:uppercase;"
+    )
+    base_link = (
+        "color:#9fb3bd;text-decoration:none;padding:5px 12px;border-radius:4px;"
+        "border:1px solid transparent;"
+    )
+    active_link = (
+        "color:#08121a;background:#00e5ff;font-weight:bold;text-decoration:none;"
+        "padding:5px 12px;border-radius:4px;border:1px solid #00e5ff;"
+    )
+    items = []
+    for key, href, label in links:
+        style = active_link if key == active else base_link
+        items.append(f'<a href="{href}" style="{style}">{label}</a>')
+    return (
+        f'<nav style="{bar_style}">'
+        f'<span style="{brand_style}">VNS Atlas</span>'
+        + "".join(items)
+        + "</nav>"
+    )
+
+
 def make_match_detail_html(db_path: str) -> str:
     defaults = _map_defaults(db_path)
     html = """<!DOCTYPE html>
@@ -933,7 +976,7 @@ def make_match_detail_html(db_path: str) -> str:
   header h1 { margin: 0; color: #00e5ff; font-size: 16px; }
   header a { color: #8bc34a; text-decoration: none; }
   #layout {
-    height: calc(100vh - 44px); display: grid;
+    height: calc(100vh - 78px); display: grid;
     grid-template-columns: minmax(520px, 48vw) minmax(0, 1fr);
     min-height: 0;
   }
@@ -1002,7 +1045,7 @@ def make_match_detail_html(db_path: str) -> str:
   }
   @media (max-width: 900px) {
     body { overflow: auto; }
-    #layout { height: auto; min-height: calc(100vh - 44px); grid-template-columns: 1fr; }
+    #layout { height: auto; min-height: calc(100vh - 78px); grid-template-columns: 1fr; }
     #camera-side { min-height: 80vh; }
     #map-side { min-height: 80vh; }
     #camera-side { border-right: 0; }
@@ -1011,9 +1054,10 @@ def make_match_detail_html(db_path: str) -> str:
 </style>
 </head>
 <body>
+__NAV__
 <header>
   <h1>Atlas Match Detail</h1>
-  <div><span id="status">waiting</span> · <a href="/">map</a> · <a href="/backend">backend</a></div>
+  <div><span id="status">waiting</span></div>
 </header>
 <div id="layout">
   <div id="camera-side">
@@ -1237,6 +1281,7 @@ setTimeout(function() { map.invalidateSize(); }, 100);
 </html>"""
     return (
         html
+        .replace("__NAV__", _nav_bar_html("map"))
         .replace("__CENTER_LAT__", f"{defaults['center_lat']:.8f}")
         .replace("__CENTER_LON__", f"{defaults['center_lon']:.8f}")
         .replace("__MIN_TILE_ZOOM__", str(defaults["min_tile_zoom"]))
@@ -1245,7 +1290,7 @@ setTimeout(function() { map.invalidateSize(); }, 100);
 
 
 def make_backend_html() -> str:
-    return """<!DOCTYPE html>
+    return ("""<!DOCTYPE html>
 <html>
 <head>
 <title>Atlas Backend Monitor</title>
@@ -1325,9 +1370,10 @@ def make_backend_html() -> str:
 </style>
 </head>
 <body>
+__NAV__
 <header>
   <h1>Atlas Backend Monitor</h1>
-  <div><span id="refresh-state">refreshing</span> · <a href="/">map</a> · <a href="/tests">tests</a></div>
+  <div><span id="refresh-state">refreshing</span></div>
 </header>
 <main>
   <div>
@@ -1432,12 +1478,12 @@ poll();
 setInterval(poll, 1000);
 </script>
 </body>
-</html>"""
+</html>""").replace("__NAV__", _nav_bar_html("backend"))
 
 
 def make_tests_html() -> str:
     """Atlas Test Dashboard: 'Run All Tests' page with per-module result cards."""
-    return """<!DOCTYPE html>
+    return ("""<!DOCTYPE html>
 <html>
 <head>
 <title>Atlas Test Dashboard</title>
@@ -1560,9 +1606,10 @@ def make_tests_html() -> str:
 </style>
 </head>
 <body>
+__NAV__
 <header>
   <h1>Atlas Test Dashboard</h1>
-  <div><span id="refresh-state">idle</span> &middot; <a href="/">map</a> &middot; <a href="/backend">backend</a></div>
+  <div><span id="refresh-state">idle</span></div>
 </header>
 <main>
   <div class="toolbar">
@@ -1739,7 +1786,7 @@ fetch('/api/tests/progress').then(function(r){return r.json();}).then(function(d
 });
 </script>
 </body>
-</html>"""
+</html>""").replace("__NAV__", _nav_bar_html("tests"))
 
 
 def make_html(db_path: str) -> str:
@@ -1800,7 +1847,7 @@ def make_html(db_path: str) -> str:
     border-radius: 8px; font-size: 12px; border: 1px solid #555;
   }}
 
-  #info {{ top: 10px; right: 10px; max-width: 280px; }}
+  #info {{ top: 44px; right: 10px; max-width: 280px; }}
   #info h3 {{ margin: 0 0 8px 0; color: #0f0; font-size: 15px; }}
   #info .stat {{ color: #aaa; margin: 2px 0; }}
   #info .stat b {{ color: #fff; }}
@@ -1816,7 +1863,7 @@ def make_html(db_path: str) -> str:
   #regions button:hover {{ background: #333; border-color: #0f0; }}
 
   #download-panel {{
-    top: 10px; left: 50%; transform: translateX(-50%);
+    top: 44px; left: 50%; transform: translateX(-50%);
     display: none; text-align: center; min-width: 400px;
     border-color: #f80;
   }}
@@ -1991,6 +2038,7 @@ def make_html(db_path: str) -> str:
 </style>
 </head>
 <body>
+<div style="position:fixed;top:0;left:0;right:0;z-index:1300;">{_nav_bar_html("map")}</div>
 <div id="map"></div>
 
 <div id="info" class="panel">
@@ -2001,7 +2049,6 @@ def make_html(db_path: str) -> str:
   <div class="stat" style="margin-top:8px; color:#f80;">
     Draw a rectangle on the map to<br>download new tiles for that area.
   </div>
-  <div class="stat" style="margin-top:8px;"><a href="/backend" target="_blank">Backend Monitor</a> · <a href="/tests" target="_blank">Test Dashboard</a></div>
 </div>
 
 <div id="download-panel" class="panel">
