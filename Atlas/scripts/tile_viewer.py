@@ -270,6 +270,13 @@ class AtlasTestFlightSession:
                 "fusion_gate_k": float(payload.get("fusion_gate_k", 3.0)),
                 "low_rate_uncertainty_m": _parse_optional_float(payload.get("low_rate_uncertainty_m")),
                 "low_rate_run_on_loss": bool(payload.get("low_rate_run_on_loss", True)),
+                # Track-A runtime flags (all default OFF -> default run unchanged).
+                # high_rate: drive fusion.predict() on coast frames from the visual
+                # frame-to-frame tracker (needs use_fusion + low_rate_every_n>1).
+                "high_rate": bool(payload.get("high_rate", False)),
+                "high_rate_gsd_m": _parse_optional_float(payload.get("high_rate_gsd_m")),
+                # camera_realism: add sensor noise + motion blur to rendered frames.
+                "camera_realism": bool(payload.get("camera_realism", False)),
                 "route_points": len(route),
                 # Recording bookkeeping (route-independent; reused for queued routes).
                 "record": self.record,
@@ -407,6 +414,12 @@ class AtlasTestFlightSession:
             fusion_gate_k=cfg["fusion_gate_k"],
             low_rate_uncertainty_m=cfg["low_rate_uncertainty_m"],
             low_rate_run_on_loss=cfg["low_rate_run_on_loss"],
+            # Track-A runtime flags (default OFF). high_rate only fires on coast
+            # frames (use_fusion + low_rate_every_n>1); camera_realism adds
+            # sensor noise + motion blur to rendered frames.
+            high_rate=bool(cfg.get("high_rate", False)),
+            high_rate_gsd_m=cfg.get("high_rate_gsd_m"),
+            camera_realism=bool(cfg.get("camera_realism", False)),
             no_gate=bool(cfg.get("no_gate", True)),
             use_gpu=bool(cfg.get("use_gpu", False)),
         )
@@ -2314,8 +2327,12 @@ def make_dataset_html(db_path: str) -> str:
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
 <style>
+  /* Single source of truth for the fixed nav-bar height (34px strip + 1px
+     border). Every map/overlay/Leaflet-control top offset is derived from this
+     so nothing can sit under the bar. */
+  :root {{ --nav-h: 35px; }}
   body {{ margin: 0; padding: 0; font-family: monospace; }}
-  #map {{ position: absolute; top: 34px; left: 0; right: 0; bottom: 0; }}
+  #map {{ position: absolute; top: var(--nav-h); left: 0; right: 0; bottom: 0; }}
 
   .panel {{
     position: absolute; z-index: 1000;
@@ -2323,7 +2340,11 @@ def make_dataset_html(db_path: str) -> str:
     border-radius: 8px; font-size: 12px; border: 1px solid #555;
   }}
 
-  #info {{ top: 88px; right: 10px; max-width: 280px; }}
+  /* Leaflet zoom (+/-) + layers controls sit at #map's top edge; nudge them
+     down a touch so they never touch the nav border. */
+  .leaflet-top {{ margin-top: 8px; }}
+
+  #info {{ top: calc(var(--nav-h) + 54px); right: 10px; max-width: 280px; }}
   #info h3 {{ margin: 0 0 8px 0; color: #0f0; font-size: 15px; }}
   #info .stat {{ color: #aaa; margin: 2px 0; }}
   #info .stat b {{ color: #fff; }}
@@ -2339,7 +2360,7 @@ def make_dataset_html(db_path: str) -> str:
   #regions button:hover {{ background: #333; border-color: #0f0; }}
 
   #download-panel {{
-    top: 78px; left: 50%; transform: translateX(-50%);
+    top: calc(var(--nav-h) + 44px); left: 50%; transform: translateX(-50%);
     display: none; text-align: center; min-width: 400px;
     border-color: #f80;
   }}
@@ -2400,7 +2421,7 @@ def make_dataset_html(db_path: str) -> str:
   /* Shifted right of the top-left Leaflet zoom (+/-) control so the
      'Remove selected tiles' button no longer sits on the zoom-out (-). */
   #remove-panel {{
-    top: 78px; left: 52px; width: 300px; border-color: #b53a3a;
+    top: calc(var(--nav-h) + 44px); left: 52px; width: 300px; border-color: #b53a3a;
   }}
   #remove-panel h3 {{ margin: 0 0 8px 0; color: #ff6f6f; font-size: 15px; }}
   #remove-panel .row {{ margin: 5px 0; }}
@@ -3588,10 +3609,20 @@ def make_html(db_path: str) -> str:
 
     # "Config default" (empty value) makes the runtime use the selected
     # config's own zoom + FAISS index instead of overriding to a generic
-    # data/faiss_z{zoom}.index. Explicit zooms are still offered.
-    flight_zoom_options = '<option value="" selected>Config default</option>\n' + "\n".join(
-        f'<option value="{z}">z{z} ({len(by_zoom[z]["tiles"]):,} tiles)</option>'
-        for z in sorted(by_zoom.keys())
+    # data/faiss_z{zoom}.index. Explicit zooms are still offered. Tile Zoom
+    # DEFAULTS to z15 (the project's standard zoom) when it is available; the
+    # client refreshTileZoomOptions() applies the same z15 default after fetch.
+    _zoom_default = 15 if 15 in by_zoom else None
+    flight_zoom_options = (
+        '<option value=""'
+        + (' selected' if _zoom_default is None else '')
+        + '>Config default</option>\n'
+        + "\n".join(
+            f'<option value="{z}"'
+            + (' selected' if z == _zoom_default else '')
+            + f'>z{z} ({len(by_zoom[z]["tiles"]):,} tiles)</option>'
+            for z in sorted(by_zoom.keys())
+        )
     )
 
     # Dataset/config selector — GUI no longer hard-codes "atlas_local".
@@ -3617,10 +3648,14 @@ def make_html(db_path: str) -> str:
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
 <style>
+  /* Single source of truth for the fixed nav-bar height (34px strip + 1px
+     border). Every map/overlay/Leaflet-control top offset is derived from this
+     so nothing can sit under the bar. */
+  :root {{ --nav-h: 35px; }}
   body {{ margin: 0; padding: 0; font-family: monospace; }}
-  /* Nav bar is a fixed 34px strip; the map + every floating panel/Leaflet
-     control must start BELOW it so nothing hides under the bar. */
-  #map {{ position: absolute; top: 34px; left: 0; right: 0; bottom: 0; }}
+  /* The map fills the viewport BELOW the nav bar; every floating panel and
+     Leaflet control is offset from --nav-h so none is clipped by the bar. */
+  #map {{ position: absolute; top: var(--nav-h); left: 0; right: 0; bottom: 0; }}
 
   .panel {{
     position: absolute; z-index: 1000;
@@ -3628,6 +3663,10 @@ def make_html(db_path: str) -> str:
     border-radius: 8px; font-size: 12px; border: 1px solid #555;
   }}
 
+  /* Leaflet zoom (+/-) and layers controls live inside #map at its top edge.
+     #map already starts at --nav-h, but give the top controls a little extra
+     breathing room so they never touch the nav border. */
+  .leaflet-top {{ margin-top: 8px; }}
   .leaflet-draw.leaflet-control {{ margin-top: 46px; }}
   .panel-title {{
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -3651,7 +3690,8 @@ def make_html(db_path: str) -> str:
   }}
   .panel.collapsed .panel-body {{ display: none; }}
   #flight-panel {{
-    top: 44px; right: 10px; width: 310px; max-height: calc(100vh - 220px); overflow-y: auto;
+    top: calc(var(--nav-h) + 10px); right: 10px; width: 310px;
+    max-height: calc(100vh - var(--nav-h) - 200px); overflow-y: auto;
     border-color: #00bcd4;
   }}
   /* Live Metrics is its own draggable/collapsible panel (split out of the
@@ -3755,7 +3795,7 @@ def make_html(db_path: str) -> str:
   #faiss-panel {{ border-color: #ffd54f; }}
   #faiss-panel h3 {{ color: #ffd54f; }}
   #camera-panel {{
-    left: 60px; top: 44px; width: 260px;
+    left: 60px; top: calc(var(--nav-h) + 10px); width: 260px;
     border-color: #00bcd4;
   }}
   #camera-panel h3 {{ margin: 0 0 8px 0; color: #00e5ff; font-size: 15px; }}
@@ -3838,6 +3878,7 @@ def make_html(db_path: str) -> str:
   <div class="row"><label title="Camera field of view in degrees — the angular width the lens sees. Wider FOV = more ground per frame.">FOV deg</label><input id="flight-fov" type="number" value="60" min="10" max="120" step="5" title="Camera field of view, in degrees."></div>
   <div class="row"><label title="Playback speed multiplier for the simulated flight. 1 = real-time, higher runs the flight faster.">Speed</label><input id="flight-speed" type="number" value="1" min="0" step="0.25" title="Simulation playback speed multiplier (1 = real-time)."></div>
   <div class="row"><label title="Keep flying until the whole route is completed (instead of stopping after a fixed time).">Until Done</label><input id="flight-until-done" type="checkbox" checked title="Fly the entire route to completion."></div>
+  <div class="row"><label title="Camera realism: add sensor noise + motion blur to each rendered frame instead of using a perfect crop. Default OFF.">Cam Realism</label><input id="flight-camera-realism" type="checkbox" title="Add sensor noise + motion blur to camera frames (camera_realism). Default OFF."></div>
 
   <!-- ===== LOW-RATE localization params (absolute fix + fusion/scheduler) ===== -->
   <details class="section" id="lowfreq-section" open>
@@ -3858,29 +3899,13 @@ def make_html(db_path: str) -> str:
     </div>
   </details>
 
-  <details class="section disabled" id="highfreq-section">
-    <summary title="High-rate visual frame-to-frame tracker. Scaffold only — these controls are greyed out and do nothing until the tracker is wired into the runtime.">High-Rate Tracker (scaffold)</summary>
-    <div class="section-body hr-scaffold">
-      <div class="group-head" title="High-rate params: not wired yet.">High-Rate Params</div>
-      <div class="scaffold-note">M2 visual frame-to-frame tracker is merged + tested but NOT wired into the runtime yet — these controls do nothing until wiring lands.</div>
-      <div class="row"><label title="Enable the high-rate frame-to-frame tracker (disabled until wired).">Use HR</label><input id="hr-use" type="checkbox" disabled title="Enable the high-rate frame-to-frame tracker (disabled until wired)."></div>
-      <div class="row">
-        <label title="Which fast tracker computes frame-to-frame motion between absolute fixes (disabled until wired).">HR Backbone</label>
-        <select id="hr-backbone" disabled title="High-rate tracker backbone (disabled until wired).">
-          <option value="lk">lk-optical-flow</option>
-          <option value="orb">orb</option>
-          <option value="superpoint">superpoint</option>
-        </select>
-      </div>
-      <div class="row">
-        <label title="Compute device for the high-rate tracker (disabled until wired).">HR Device</label>
-        <select id="hr-device" disabled title="High-rate tracker compute device (disabled until wired).">
-          <option value="auto">auto</option>
-          <option value="cuda">cuda</option>
-          <option value="cpu">cpu</option>
-        </select>
-      </div>
-      <div class="row"><label title="Target update rate for the high-rate tracker in Hz (disabled until wired).">HR Target Hz</label><input id="hr-target-hz" type="number" value="30" min="1" step="1" disabled title="High-rate tracker target rate in Hz (disabled until wired)."></div>
+  <details class="section" id="highfreq-section">
+    <summary title="High-rate visual frame-to-frame tracker (M2). Drives fusion.predict() on coast frames from a real frame-to-frame visual measurement instead of a perfect ground-truth dead-reckon.">High-Rate Tracker</summary>
+    <div class="section-body">
+      <div class="group-head" title="High-rate (visual frame-to-frame) tracker params, wired to the runtime.">High-Rate Params</div>
+      <div class="scaffold-note">high_rate only runs on coast frames — enable Fusion and set 'Low-rate 1/N' &gt; 1 to exercise it.</div>
+      <div class="row"><label title="Enable high_rate: use the visual frame-to-frame tracker on coast frames instead of perfect ground-truth dead-reckoning. Needs Use Fusion ON + Low-rate 1/N &gt; 1. Default OFF.">Enable HR</label><input id="flight-high-rate" type="checkbox" title="Enable high_rate (visual frame-to-frame). Use the visual tracker on coast frames instead of perfect ground-truth; needs Use Fusion ON + Low-rate 1/N &gt; 1. Default OFF."></div>
+      <div class="row"><label title="Optional ground-sample-distance (metres/pixel) for the high-rate tracker's frame rendering. Blank = use the mosaic GSD.">HR GSD m</label><input id="flight-high-rate-gsd" type="number" placeholder="auto" min="0" step="0.1" title="high_rate_gsd_m: ground-sample-distance in metres/pixel for the high-rate tracker. Blank = use the mosaic GSD."></div>
     </div>
   </details>
 
@@ -4179,6 +4204,9 @@ function refreshTileZoomOptions(keepCurrent) {{
       var values = zooms.map(function(item) {{ return String(item.zoom); }});
       if (previous && values.indexOf(previous) >= 0) {{
         select.value = previous;
+      }} else if (values.indexOf('15') >= 0) {{
+        // Default Tile Zoom to z15 (the project's standard zoom) when available.
+        select.value = '15';
       }} else {{
         select.value = String(zooms[zooms.length - 1].zoom);
       }}
@@ -4294,12 +4322,19 @@ function buildFlightPayload() {{
     low_rate_every_n: Math.max(1, Number(document.getElementById('flight-low-rate-n').value) || 1),
     fusion_gate_k: Number(document.getElementById('flight-fusion-gate-k').value),
     low_rate_run_on_loss: document.getElementById('flight-low-rate-on-loss').checked,
+    // Track-A runtime flags (all default OFF -> a default run is unchanged).
+    high_rate: document.getElementById('flight-high-rate').checked,
+    camera_realism: document.getElementById('flight-camera-realism').checked,
     record: document.getElementById('flight-record').checked,
     include_frames: true,
     no_gate: true
   }};
   if (uncertRaw !== '' && !isNaN(Number(uncertRaw))) {{
     payload.low_rate_uncertainty_m = Number(uncertRaw);
+  }}
+  var hrGsdRaw = document.getElementById('flight-high-rate-gsd').value;
+  if (hrGsdRaw !== '' && !isNaN(Number(hrGsdRaw))) {{
+    payload.high_rate_gsd_m = Number(hrGsdRaw);
   }}
   return payload;
 }}
