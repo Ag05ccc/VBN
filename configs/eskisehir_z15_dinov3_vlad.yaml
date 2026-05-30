@@ -1,0 +1,40 @@
+# VNS config: Eskişehir WEST z15 with DINOv3 SAT-493M + VLAD descriptors.
+# Use this profile for low-frequency DINOv3/VLAD retrieval on Eskişehir routes.
+
+area_of_interest:
+  name: "eskisehir_z15_dinov3_vlad"
+  lat_min: 39.30
+  lat_max: 39.65
+  lon_min: 30.90
+  lon_max: 31.65
+
+tiles:
+  zoom: 15
+  source: "esri"
+  output_dir: "Atlas/data/tiles"
+  download_delay: 0.1
+  image_format: "png"
+
+database:
+  path: "Atlas/data/tile_db.sqlite"
+
+features:
+  backbone: "dinov3"
+  model: "dinov3_vitl16_sat493m"
+  descriptor: "vlad"
+  input_size: 256
+  batch_size: 4
+  device: "auto"
+  store_path: "data/features_eskisehir_z15_dinov3_vlad.h5"
+
+vlad:
+  clusters: 64
+  codebook_path: "data/vlad/eskisehir_z15_dinov3_sat493m_k64.npy"
+  random_state: 0
+  max_descriptors: 100000
+
+matching:
+  index_type: "flat"
+  top_k: 10
+  index_path: "data/faiss_eskisehir_z15_dinov3_vlad.index"
+  metadata_path: "data/faiss_eskisehir_z15_dinov3_vlad_metadata.npy"

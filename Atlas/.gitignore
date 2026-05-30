@@ -1,0 +1,9 @@
+# Downloaded tile imagery (regenerated via the GUI)
+data/tiles/*
+!data/tiles/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/

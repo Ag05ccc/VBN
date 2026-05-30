@@ -1,0 +1,741 @@
+"""Headless test-flight runner for VBN."""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+
+from vns.core.config import load_config, resolve_config_path
+from vns.core.geo import route_length_m
+from vns.evaluation.metrics import summarize_errors
+from vns.pipeline.frame_matcher import (
+    FrameMatchOptions,
+    FrameMatchOutput,
+    FrameMatchState,
+    match_frame,
+)
+from vns.pipeline.matcher_factory import MatcherFactoryOptions, build_matcher_bundle
+from vns.pipeline.simulation_factory import (
+    RouteOptions,
+    SimulationBundle,
+    SimulationOptions,
+    build_waypoints,
+    build_runner,
+    build_simulation_bundle,
+)
+from vns.runtime.events import (
+    PositionEstimate,
+    RuntimeCandidate,
+    TestFlightEvent,
+    encode_frame_b64,
+)
+from vns.runtime.footprint import camera_footprint_polygon
+from vns.simulation.camera_model import CameraModel
+from vns.simulation.mosaic import TileMosaic
+from vns.tiles.database import TileDatabase
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class TestFlightOptions:
+    config: str | Path = "atlas_local"
+    tile_zoom: int | None = None
+    matcher: str = "template"
+    route: str = "rectangle"
+    legs: int = 5
+    route_margin: float = 0.15
+    duration_s: float = 45.0
+    dt: float = 0.1
+    record_hz: float = 1.0
+    alt_ft: float = 500.0
+    fov_deg: float = 60.0
+    search_radius_m: float = 800.0
+    max_search_radius_m: float | None = None
+    min_score: float = 0.3
+    # FAISS confidence gate: max L2 distance on normalised embeddings.
+    # Correct matches at matched GSD sit ~0.2-0.6, so 0.25 was too strict.
+    conf_threshold: float = 0.7
+    no_attitude_warp: bool = True
+    no_gate: bool = True
+    tile_aligned: bool = False
+    top_k: int | None = None
+    # FAISS + LightGlue geometric verification / sub-tile refinement.
+    lightglue_verify: bool = False
+    verify_min_inliers: int = 10
+    verify_min_score: float = 0.02
+    verify_search_radius_m: float = 300.0
+    verify_max_candidates: int = 5
+    # Resample the map crop to the camera GSD before LightGlue matching (opt-in).
+    match_gsd: bool = False
+    use_gpu: bool = True
+    include_frames: bool = False
+    include_match_debug: bool = False
+    show_lightglue_window: bool = False
+    lightglue_window_every_n: int = 1
+    lightglue_window_wait_ms: int = 50
+    frame_format: str = "JPEG"
+    mosaic_cache_dir: Path = Path("data")
+    route_waypoints: tuple[tuple[float, float], ...] | None = None
+    route_bounds_margin_deg: float = 0.01
+    route_until_complete: bool = False
+    duration_margin: float = 1.3
+
+
+@dataclass(frozen=True)
+class TestFlightRunResult:
+    events: list[TestFlightEvent]
+    metrics: dict[str, Any]
+    elapsed_s: float
+    config_path: str
+    matcher: str
+
+    @property
+    def passed(self) -> bool:
+        return self.metrics["valid_frames"] > 0
+
+    def to_dict(self, *, include_frames: bool = False) -> dict[str, Any]:
+        return {
+            "config_path": self.config_path,
+            "matcher": self.matcher,
+            "elapsed_s": self.elapsed_s,
+            "passed": self.passed,
+            "metrics": self.metrics,
+            "events": [
+                _event_dict(event, include_frames=include_frames)
+                for event in self.events
+            ],
+        }
+
+    def save_json(self, path: Path | str, *, include_frames: bool = False) -> Path:
+        output_path = Path(path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(self.to_dict(include_frames=include_frames), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return output_path
+
+    def save_jsonl(self, path: Path | str, *, include_frames: bool = False) -> Path:
+        output_path = Path(path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("w", encoding="utf-8") as f:
+            for event in self.events:
+                f.write(json.dumps(_event_dict(event, include_frames=include_frames)) + "\n")
+        return output_path
+
+
+TestFlightOptions.__test__ = False
+TestFlightRunResult.__test__ = False
+
+
+class TestFlightRunner:
+    """Step-by-step VBN runner that does not depend on Atlas or a GUI."""
+
+    def __init__(self, options: TestFlightOptions) -> None:
+        self.options = options
+        self.config_path = resolve_config_path(options.config)
+        self.cfg = _apply_tile_zoom_override(load_config(self.config_path), options.tile_zoom)
+        self.db = TileDatabase(self.cfg["database"]["path"])
+        self.mosaic = self._load_mosaic()
+        self.camera = CameraModel(
+            fov_deg=options.fov_deg,
+            output_size=224,
+            apply_attitude_warp=not options.no_attitude_warp,
+        )
+        self.sim_options = SimulationOptions(
+            use_jsbsim=False,
+            dt=options.dt,
+            record_hz=options.record_hz,
+            duration_s=options.duration_s,
+            alt_ft=options.alt_ft,
+            duration_margin=options.duration_margin,
+        )
+        self.sim_bundle = self._build_simulation_bundle()
+        self.matcher_bundle = build_matcher_bundle(
+            self.cfg,
+            self.mosaic,
+            self.db,
+            MatcherFactoryOptions(
+                template=options.matcher == "template",
+                patch=options.matcher == "patch",
+                lightglue=options.matcher == "lightglue",
+                search_radius_m=options.search_radius_m,
+                min_score=options.min_score,
+                region_tag=str(self.cfg.get("area_of_interest", {}).get("name", "default")),
+                zoom_tag=int(self.cfg["tiles"]["zoom"]),
+                use_gpu=options.use_gpu,
+                lightglue_verify=options.lightglue_verify,
+                verify_min_inliers=options.verify_min_inliers,
+                verify_min_score=options.verify_min_score,
+                verify_search_radius_m=options.verify_search_radius_m,
+                verify_max_candidates=options.verify_max_candidates,
+                verify_fov_deg=options.fov_deg,
+                match_gsd=options.match_gsd,
+            ),
+        )
+        self.gate = self._build_gate()
+
+    def iter_events(self) -> Iterable[TestFlightEvent]:
+        """Yield one runtime event per simulated camera frame."""
+        trajectory = self.sim_bundle.runner.run_route(
+            self.sim_bundle.waypoints,
+            max_duration_s=self.sim_bundle.duration_s,
+            record_every_n=self.sim_bundle.record_every_n,
+        )
+        match_state = FrameMatchState(
+            last_good_lat=self.sim_bundle.waypoints[0][0],
+            last_good_lon=self.sim_bundle.waypoints[0][1],
+            last_good_t_sec=trajectory[0].t_sec if trajectory else 0.0,
+        )
+        frame_options = FrameMatchOptions(
+            fov_deg=self.options.fov_deg,
+            search_radius_m=self.options.search_radius_m,
+            max_search_radius_m=self.options.max_search_radius_m,
+            max_speed_ms=80.0,
+            tile_aligned=self.options.tile_aligned,
+            show_lightglue_viz=self.options.show_lightglue_window,
+            show_lightglue_viz_every_n=self.options.lightglue_window_every_n,
+            show_lightglue_viz_wait_ms=self.options.lightglue_window_wait_ms,
+            top_k=self._top_k(),
+        )
+
+        for i, state in enumerate(trajectory):
+            output = match_frame(
+                state=state,
+                frame_index=i,
+                previous_state=trajectory[i - 1] if i > 0 else None,
+                camera=self.camera,
+                mosaic=self.mosaic,
+                matchers=self.matcher_bundle,
+                gate=self.gate,
+                options=frame_options,
+                match_state=match_state,
+            )
+            yield self._event_from_output(
+                output,
+                state=state,
+                frame_index=i,
+                total_frames=len(trajectory),
+            )
+
+    def run(self) -> TestFlightRunResult:
+        started = time.perf_counter()
+        events = list(self.iter_events())
+        elapsed_s = time.perf_counter() - started
+        errors = [event.error_m for event in events if event.error_m is not None]
+        skipped = sum(1 for event in events if event.status.startswith("skipped"))
+        held = sum(1 for event in events if event.estimated_position is None and not event.status.startswith("skipped"))
+        summary = summarize_errors(
+            errors,
+            total_frames=len(events),
+            skipped_frames=skipped,
+            held_frames=held,
+            elapsed_s=elapsed_s,
+        )
+        return TestFlightRunResult(
+            events=events,
+            metrics=_summary_dict(summary),
+            elapsed_s=elapsed_s,
+            config_path=str(self.config_path),
+            matcher=self.matcher_bundle.mode,
+        )
+
+    def _load_mosaic(self) -> TileMosaic:
+        aoi = self.cfg["area_of_interest"]
+        zoom = int(self.cfg["tiles"]["zoom"])
+        bounds = self._mosaic_bounds()
+        region_tag = str(aoi.get("name", "runtime"))
+        bounds_tag = _bounds_tag(bounds)
+        cache_path = self.options.mosaic_cache_dir / f"runtime_mosaic_{region_tag}_z{zoom}_{bounds_tag}.npy"
+
+        if cache_path.exists():
+            data = np.load(str(cache_path), allow_pickle=True).item()
+            return TileMosaic(
+                data["image"],
+                zoom,
+                data["tx_min"],
+                data["ty_min"],
+                data["gsd_m"],
+            )
+
+        mosaic = TileMosaic.build(self.db, zoom=zoom, bounds=bounds)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(
+            str(cache_path),
+            {
+                "image": mosaic.image,
+                "tx_min": mosaic.tx_min,
+                "ty_min": mosaic.ty_min,
+                "gsd_m": mosaic.gsd_m,
+            },
+        )
+        return mosaic
+
+    def _build_simulation_bundle(self) -> SimulationBundle:
+        if self.options.route_waypoints is None:
+            if self.options.route_until_complete:
+                waypoints = build_waypoints(
+                    self.cfg["area_of_interest"],
+                    RouteOptions(
+                        route=self.options.route,
+                        legs=self.options.legs,
+                        margin=self.options.route_margin,
+                    ),
+                )
+                route_len = route_length_m(waypoints)
+                runner = build_runner(self.sim_options)
+                record_every_n = max(1, int(1.0 / (self.sim_options.dt * self.sim_options.record_hz)))
+                return SimulationBundle(
+                    waypoints=waypoints,
+                    runner=runner,
+                    record_every_n=record_every_n,
+                    duration_s=self._route_duration_s(route_len),
+                    route_length_m=route_len,
+                )
+            return build_simulation_bundle(
+                self.cfg["area_of_interest"],
+                RouteOptions(
+                    route=self.options.route,
+                    legs=self.options.legs,
+                    margin=self.options.route_margin,
+                ),
+                self.sim_options,
+            )
+
+        waypoints = list(self.options.route_waypoints)
+        if len(waypoints) < 2:
+            raise ValueError("route_waypoints must contain at least two points")
+
+        runner = build_runner(self.sim_options)
+        record_every_n = max(1, int(1.0 / (self.sim_options.dt * self.sim_options.record_hz)))
+        return SimulationBundle(
+            waypoints=waypoints,
+            runner=runner,
+            record_every_n=record_every_n,
+            duration_s=self._route_duration_s(route_length_m(waypoints)),
+            route_length_m=route_length_m(waypoints),
+        )
+
+    def _route_duration_s(self, route_len_m: float) -> float:
+        if not self.options.route_until_complete:
+            return self.sim_options.duration_s
+        route_time_s = route_len_m / self.sim_options.cruise_ms * self.options.duration_margin
+        return max(1.0, route_time_s + 5.0)
+
+    def _top_k(self) -> int:
+        if self.options.top_k is not None:
+            return max(1, int(self.options.top_k))
+        return max(1, int(self.cfg.get("matching", {}).get("top_k", 5)))
+
+    def _mosaic_bounds(self) -> tuple[float, float, float, float]:
+        if self.options.route_waypoints:
+            lats = [point[0] for point in self.options.route_waypoints]
+            lons = [point[1] for point in self.options.route_waypoints]
+            margin = self.options.route_bounds_margin_deg
+            return (
+                min(lats) - margin,
+                max(lats) + margin,
+                min(lons) - margin,
+                max(lons) + margin,
+            )
+
+        aoi = self.cfg["area_of_interest"]
+        return (aoi["lat_min"], aoi["lat_max"], aoi["lon_min"], aoi["lon_max"])
+
+    def _build_gate(self) -> Any | None:
+        if self.options.no_gate or self.matcher_bundle.mode in {"template", "lightglue"}:
+            return None
+
+        from vns.matching.spatial_gate import SpatialGate
+
+        gate = SpatialGate(max_speed_ms=80.0, margin=1.5,
+                           conf_threshold=self.options.conf_threshold, conf_ratio=0.95)
+        gate.init(self.sim_bundle.waypoints[0][0], self.sim_bundle.waypoints[0][1], t_sec=0.0)
+        return gate
+
+    def _event_from_output(
+        self,
+        output: FrameMatchOutput,
+        *,
+        state: Any,
+        frame_index: int,
+        total_frames: int,
+    ) -> TestFlightEvent:
+        candidates = [RuntimeCandidate.from_match(match) for match in output.matches]
+        estimated = None
+        estimated_footprint = None
+        if output.best is not None:
+            estimated = PositionEstimate(
+                lat=float(output.best["lat_center"]),
+                lon=float(output.best["lon_center"]),
+            )
+            estimated_footprint = camera_footprint_polygon(
+                lat=float(output.best["lat_center"]),
+                lon=float(output.best["lon_center"]),
+                alt_m=float(state.alt_m),
+                fov_deg=self.options.fov_deg,
+                heading_deg=float(state.heading_deg),
+            )
+        frame_b64 = None
+        frame_format = None
+        if self.options.include_frames and output.frame is not None:
+            frame_format = self.options.frame_format
+            frame_b64 = encode_frame_b64(output.frame, image_format=frame_format)
+
+        matcher_debug = None
+        if self.options.include_match_debug:
+            match = output.best or (output.matches[0] if output.matches else None)
+            matcher_debug = _matcher_debug(match)
+            if matcher_debug is None and output.debug is not None:
+                matcher_debug = _matcher_debug_from_output(output.debug)
+            # Surface the verifier's per-candidate accept/reject table whether the
+            # frame was accepted (winner debug above) or held (no winner), so the
+            # GUI can render the LightGlue accept-vs-reject comparison.
+            if output.debug is not None and output.debug.get("type") == "faiss_verify":
+                if matcher_debug is None:
+                    matcher_debug = {"type": "faiss_verify"}
+                matcher_debug["verify"] = output.debug.get("verification") or {}
+            if matcher_debug is not None and match is not None:
+                crop_b64 = _mosaic_crop_b64(
+                    self.mosaic.image,
+                    match.get("mosaic_crop_origin"),
+                    match.get("mosaic_crop_size"),
+                    image_format=self.options.frame_format,
+                )
+                if crop_b64 is not None:
+                    matcher_debug["mosaic_crop_b64"] = crop_b64
+                    matcher_debug["mosaic_crop_format"] = self.options.frame_format
+                crop_bounds = _mosaic_crop_bounds(
+                    self.mosaic,
+                    match.get("mosaic_crop_origin"),
+                    match.get("mosaic_crop_size"),
+                )
+                if crop_bounds is not None:
+                    matcher_debug["mosaic_crop_bounds"] = crop_bounds
+                match_viz_b64 = _lightglue_match_viz_b64(
+                    output.frame,
+                    self.mosaic.image,
+                    match,
+                    image_format=self.options.frame_format,
+                )
+                if match_viz_b64 is not None:
+                    matcher_debug["match_viz_b64"] = match_viz_b64
+                    matcher_debug["match_viz_format"] = self.options.frame_format
+            if matcher_debug is not None and "mosaic_crop_bounds" not in matcher_debug:
+                search_bounds = _search_area_bounds(matcher_debug)
+                if search_bounds is not None:
+                    matcher_debug["mosaic_crop_bounds"] = search_bounds
+
+        return TestFlightEvent(
+            frame_index=frame_index,
+            total_frames=total_frames,
+            t_sec=float(state.t_sec),
+            matcher=self.matcher_bundle.mode,
+            status=output.status,
+            true_position=PositionEstimate(
+                lat=float(state.lat),
+                lon=float(state.lon),
+                alt_m=float(state.alt_m),
+                heading_deg=float(state.heading_deg),
+            ),
+            estimated_position=estimated,
+            footprint=camera_footprint_polygon(
+                lat=float(state.lat),
+                lon=float(state.lon),
+                alt_m=float(state.alt_m),
+                fov_deg=self.options.fov_deg,
+                heading_deg=float(state.heading_deg),
+            ),
+            estimated_footprint=estimated_footprint,
+            error_m=output.error_m,
+            gate_radius_m=output.gate_radius_m,
+            candidates=candidates,
+            camera_frame_b64=frame_b64,
+            camera_frame_format=frame_format,
+            matcher_debug=matcher_debug,
+            zoom=int(self.mosaic.zoom) if getattr(self.mosaic, "zoom", None) is not None else None,
+        )
+
+
+def _summary_dict(summary: Any) -> dict[str, Any]:
+    def finite(value: float | None) -> float | None:
+        if value is None or not np.isfinite(value):
+            return None
+        return float(value)
+
+    return {
+        "total_frames": summary.total_frames,
+        "valid_frames": summary.valid_frames,
+        "skipped_frames": summary.skipped_frames,
+        "held_frames": summary.held_frames,
+        "mean_error_m": finite(summary.mean_error_m),
+        "cep50_m": finite(summary.cep50_m),
+        "cep90_m": finite(summary.cep90_m),
+        "cep95_m": finite(summary.cep95_m),
+        "max_error_m": finite(summary.max_error_m),
+        "under_100m_pct": summary.under_100m_pct,
+        "under_300m_pct": summary.under_300m_pct,
+        "fps": finite(summary.fps),
+    }
+
+
+def _apply_tile_zoom_override(cfg: dict[str, Any], tile_zoom: int | None) -> dict[str, Any]:
+    if tile_zoom is None:
+        return cfg
+
+    zoom = int(tile_zoom)
+    updated = copy.deepcopy(cfg)
+    updated.setdefault("tiles", {})["zoom"] = zoom
+
+    matching = updated.setdefault("matching", {})
+
+    # Prefer the config's own (region-specific) index when the selected zoom
+    # matches the config's zoom. Otherwise selecting e.g. z15 for a z14 region
+    # would silently load the cross-region global data/faiss_z{zoom}.index and
+    # match in the wrong place (e.g. Cappadocia instead of Eskişehir).
+    config_zoom = int(cfg.get("tiles", {}).get("zoom", -1))
+    cfg_index = cfg.get("matching", {}).get("index_path")
+    cfg_meta = cfg.get("matching", {}).get("metadata_path")
+    if (zoom == config_zoom and cfg_index and cfg_meta
+            and Path(cfg_index).exists() and Path(cfg_meta).exists()):
+        return updated  # keep the dedicated index
+
+    index_candidate = Path("data") / f"faiss_z{zoom}.index"
+    metadata_candidate = Path("data") / f"faiss_z{zoom}_metadata.npy"
+    if index_candidate.exists() and metadata_candidate.exists():
+        matching["index_path"] = str(index_candidate)
+        matching["metadata_path"] = str(metadata_candidate)
+
+    return updated
+
+
+def _bounds_tag(bounds: tuple[Any, Any, Any, Any]) -> str:
+    return "_".join(f"{float(value):.5f}".replace("-", "m").replace(".", "p") for value in bounds)
+
+
+def _event_dict(event: TestFlightEvent, *, include_frames: bool) -> dict[str, Any]:
+    data = event.to_dict()
+    if not include_frames:
+        data.pop("camera_frame_b64", None)
+        data.pop("camera_frame_format", None)
+        debug = data.get("matcher_debug")
+        if isinstance(debug, dict) and "mosaic_crop_b64" in debug:
+            # Copy before stripping: to_dict() returns matcher_debug by reference.
+            data["matcher_debug"] = {
+                k: v for k, v in debug.items()
+                if k not in (
+                    "mosaic_crop_b64",
+                    "mosaic_crop_format",
+                    "match_viz_b64",
+                    "match_viz_format",
+                )
+            }
+    return data
+
+
+def _matcher_debug(match: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not match or "n_matches" not in match:
+        return None
+
+    return {
+        "type": "lightglue",
+        "score": _finite_float(match.get("score")),
+        "n_matches": _optional_int(match.get("n_matches")),
+        "n_inliers": _optional_int(match.get("n_inliers")),
+        "n_kp_query": _optional_int(match.get("n_kp_query")),
+        "n_kp_mosaic": _optional_int(match.get("n_kp_mosaic")),
+        "query_keypoints": _points(match.get("kp_query_matched"), limit=60),
+        "mosaic_keypoints": _points(match.get("kp_mosaic_matched"), limit=60),
+        "mosaic_crop_origin": _tuple2(match.get("mosaic_crop_origin")),
+        "mosaic_crop_size": _tuple2(match.get("mosaic_crop_size")),
+        "search_radius_m": _finite_float(match.get("search_radius_m")),
+    }
+
+
+def _matcher_debug_from_output(debug: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(debug, dict):
+        return None
+    return {
+        "type": debug.get("type", "lightglue"),
+        "search_radius_m": _finite_float(debug.get("search_radius_m")),
+        "search_center_lat": _finite_float(debug.get("search_center_lat")),
+        "search_center_lon": _finite_float(debug.get("search_center_lon")),
+        "elapsed_since_last_good_s": _finite_float(debug.get("elapsed_since_last_good_s")),
+    }
+
+
+def _search_area_bounds(debug: dict[str, Any]) -> dict[str, Any] | None:
+    lat = debug.get("search_center_lat")
+    lon = debug.get("search_center_lon")
+    radius_m = debug.get("search_radius_m")
+    if lat is None or lon is None or radius_m is None:
+        return None
+    try:
+        lat = float(lat)
+        lon = float(lon)
+        radius_m = float(radius_m)
+    except (TypeError, ValueError):
+        return None
+    if radius_m <= 0:
+        return None
+
+    dlat = radius_m / 111_000.0
+    cos_lat = max(0.01, abs(np.cos(np.radians(lat))))
+    dlon = radius_m / (111_000.0 * cos_lat)
+    lat_min = lat - dlat
+    lat_max = lat + dlat
+    lon_min = lon - dlon
+    lon_max = lon + dlon
+    return {
+        "lat_min": lat_min,
+        "lat_max": lat_max,
+        "lon_min": lon_min,
+        "lon_max": lon_max,
+        "polygon": [
+            {"lat": lat_max, "lon": lon_min},
+            {"lat": lat_max, "lon": lon_max},
+            {"lat": lat_min, "lon": lon_max},
+            {"lat": lat_min, "lon": lon_min},
+        ],
+        "source": "dynamic_search_radius",
+    }
+
+
+def _mosaic_crop_b64(
+    image: Any,
+    origin: Any,
+    size: Any,
+    *,
+    image_format: str,
+) -> str | None:
+    """Encode the mosaic search-area crop so the GUI can show it beside the camera frame."""
+    if image is None or origin is None or size is None:
+        return None
+    try:
+        x0, y0 = int(origin[0]), int(origin[1])
+        w, h = int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    x0 = max(0, x0)
+    y0 = max(0, y0)
+    crop = image[y0:y0 + h, x0:x0 + w]  # numpy clamps the upper bound to the image edge
+    if crop.size == 0:
+        return None
+    return encode_frame_b64(crop, image_format=image_format)
+
+
+def _mosaic_crop_bounds(mosaic: Any, origin: Any, size: Any) -> dict[str, Any] | None:
+    if mosaic is None or origin is None or size is None:
+        return None
+    try:
+        x0, y0 = float(origin[0]), float(origin[1])
+        w, h = float(size[0]), float(size[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if w <= 0 or h <= 0 or not hasattr(mosaic, "pixel_to_latlon"):
+        return None
+
+    x1 = x0 + w
+    y1 = y0 + h
+    corners = [
+        mosaic.pixel_to_latlon(x0, y0),
+        mosaic.pixel_to_latlon(x1, y0),
+        mosaic.pixel_to_latlon(x1, y1),
+        mosaic.pixel_to_latlon(x0, y1),
+    ]
+    points = [{"lat": float(lat), "lon": float(lon)} for lat, lon in corners]
+    lats = [point["lat"] for point in points]
+    lons = [point["lon"] for point in points]
+    return {
+        "lat_min": min(lats),
+        "lat_max": max(lats),
+        "lon_min": min(lons),
+        "lon_max": max(lons),
+        "polygon": points,
+    }
+
+
+def _lightglue_match_viz_b64(
+    frame: Any,
+    mosaic_image: Any,
+    match: dict[str, Any],
+    *,
+    image_format: str,
+) -> str | None:
+    if frame is None or mosaic_image is None:
+        return None
+    origin = match.get("mosaic_crop_origin")
+    size = match.get("mosaic_crop_size")
+    if origin is None or size is None:
+        return None
+    try:
+        x0, y0 = int(origin[0]), int(origin[1])
+        w, h = int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+
+    x0 = max(0, x0)
+    y0 = max(0, y0)
+    mosaic_crop = mosaic_image[y0:y0 + h, x0:x0 + w]
+    if mosaic_crop.size == 0:
+        return None
+
+    try:
+        import cv2
+        from vns.matching.lightglue_matcher import LightGlueMatcher
+
+        query = np.asarray(frame)
+        viz_bgr = LightGlueMatcher.draw_matches(query, mosaic_crop, match)
+        viz_rgb = cv2.cvtColor(viz_bgr, cv2.COLOR_BGR2RGB)
+    except Exception:
+        logger.exception("Failed to build LightGlue match visualization")
+        return None
+
+    return encode_frame_b64(viz_rgb, image_format=image_format, quality=85)
+
+
+def _points(value: Any, *, limit: int) -> list[dict[str, float]]:
+    if value is None:
+        return []
+    arr = np.asarray(value, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] < 2:
+        return []
+    return [
+        {"x": float(point[0]), "y": float(point[1])}
+        for point in arr[:limit]
+        if np.isfinite(point[0]) and np.isfinite(point[1])
+    ]
+
+
+def _tuple2(value: Any) -> list[float] | None:
+    if value is None or len(value) < 2:
+        return None
+    return [float(value[0]), float(value[1])]
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    return int(value)
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    value = float(value)
+    return value if np.isfinite(value) else None
+
+
+TestFlightRunner.__test__ = False

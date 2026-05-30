@@ -1,0 +1,30 @@
+# VNS config for consuming tiles prepared by Atlas.
+
+area_of_interest:
+  name: "atlas_local"
+  lat_min: 38.62
+  lat_max: 38.70
+  lon_min: 34.80
+  lon_max: 34.92
+
+tiles:
+  zoom: 15
+  source: "esri"
+  output_dir: "Atlas/data/tiles"
+  download_delay: 0.1
+  image_format: "png"
+
+database:
+  path: "Atlas/data/tile_db.sqlite"
+
+features:
+  model: "dinov2_vitb14"
+  batch_size: 32
+  device: "auto"
+  store_path: "data/features_atlas_local.h5"
+
+matching:
+  index_type: "flat"
+  top_k: 5
+  index_path: "data/faiss_atlas_local.index"
+  metadata_path: "data/faiss_atlas_local_metadata.npy"

@@ -1,0 +1,13 @@
+name: no_gate_baseline
+description: "Raw FAISS retrieval baseline with spatial gating disabled."
+
+parameters:
+  duration: 180
+  dt: 0.1
+  record_hz: 2.0
+  alt_ft: 500
+  fov: 60
+  route: rectangle
+  no_attitude_warp: true
+  no_gate: true
+  no_final_window: true

@@ -1,0 +1,32 @@
+# VNS config: Eskişehir WEST region at zoom 15 (~3.7 m/px).
+# This is where routes are typically drawn (lon ~31.0-31.6); the z14 block sits
+# further east, so a dedicated z15 index is needed here.
+
+area_of_interest:
+  name: "eskisehir_z15"
+  lat_min: 39.30
+  lat_max: 39.65
+  lon_min: 30.90
+  lon_max: 31.65
+
+tiles:
+  zoom: 15
+  source: "esri"
+  output_dir: "Atlas/data/tiles"
+  download_delay: 0.1
+  image_format: "png"
+
+database:
+  path: "Atlas/data/tile_db.sqlite"
+
+features:
+  model: "dinov2_vitb14"
+  batch_size: 32
+  device: "auto"
+  store_path: "data/features_eskisehir_z15.h5"
+
+matching:
+  index_type: "flat"
+  top_k: 5
+  index_path: "data/faiss_eskisehir_z15.index"
+  metadata_path: "data/faiss_eskisehir_z15_metadata.npy"

@@ -1,0 +1,31 @@
+# VNS config: Eskişehir region at zoom 14 (~7.5 m/px).
+# Dense 16x40 z14 tile block, used for FAISS localization and GSD experiments.
+
+area_of_interest:
+  name: "eskisehir_z14"
+  lat_min: 39.10
+  lat_max: 39.80
+  lon_min: 31.64
+  lon_max: 32.00
+
+tiles:
+  zoom: 14
+  source: "esri"
+  output_dir: "Atlas/data/tiles"
+  download_delay: 0.1
+  image_format: "png"
+
+database:
+  path: "Atlas/data/tile_db.sqlite"
+
+features:
+  model: "dinov2_vitb14"
+  batch_size: 32
+  device: "auto"
+  store_path: "data/features_eskisehir_z14.h5"
+
+matching:
+  index_type: "flat"
+  top_k: 5
+  index_path: "data/faiss_eskisehir_z14.index"
+  metadata_path: "data/faiss_eskisehir_z14_metadata.npy"

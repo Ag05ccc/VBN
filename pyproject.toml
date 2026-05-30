@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vns"
+version = "0.1.0"
+description = "Visual Navigation System prototype for GPS-denied UAV localization."
+requires-python = ">=3.10"
+dependencies = [
+    "faiss-cpu>=1.8.0",
+    "h5py>=3.9.0",
+    "matplotlib>=3.8.0",
+    "numpy>=1.24.0",
+    "opencv-python>=4.8.0",
+    "Pillow>=10.0.0",
+    "pyyaml>=6.0",
+    "requests>=2.31.0",
+    "scikit-learn>=1.4.0",
+    "timm>=0.9.0",
+    "torch>=2.1.0",
+    "torchvision>=0.16.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-cov>=4.1.0",
+]
+sim = [
+    "jsbsim>=1.2.0",
+]
+lightglue = [
+    "lightglue @ git+https://github.com/cvg/LightGlue.git",
+]
+all = [
+    "jsbsim>=1.2.0",
+    "lightglue @ git+https://github.com/cvg/LightGlue.git",
+    "pytest>=7.4.0",
+    "pytest-cov>=4.1.0",
+]
+
+[project.scripts]
+vns-prepare-dataset = "vns.cli.prepare_dataset:main"
+vns-inspect-dataset = "vns.cli.inspect_dataset:main"
+vns-run-experiment = "vns.cli.run_experiment:main"
+vns-run-jsbsim = "vns.cli.run_jsbsim:main"
+vns-extract-features = "vns.cli.extract_features:main"
+vns-build-index = "vns.cli.build_index:main"
+vns-atlas-viewer = "vns.cli.atlas_viewer:main"
+vns-run-benchmark = "vns.cli.run_benchmark:main"
+vns-view-benchmark = "vns.cli.view_benchmark:main"
+vns-run-test-flight = "vns.cli.run_test_flight:main"
+vns-query-low-rate = "vns.cli.query_low_rate:main"
+
+[tool.setuptools.packages.find]
+include = ["vns*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "Atlas/tests"]
+markers = [
+    "unit: small isolated checks for one function or class",
+    "integration: multi-module checks that avoid heavy model/runtime dependencies",
+    "benchmark: controlled repeatable validation runs with explicit metrics",
+    "gpu: tests or benchmarks that require CUDA/GPU model execution",
+    "slow: checks that are too expensive for the normal edit-test loop",
+]

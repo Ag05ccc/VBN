@@ -1,0 +1,3444 @@
+#!/usr/bin/env python3
+"""
+Interactive tile viewer — serves downloaded tiles on a Leaflet map.
+Includes draw-to-download: select a region on the map and download tiles.
+
+Usage:
+    python scripts/tile_viewer.py
+    python scripts/tile_viewer.py --port 8080
+"""
+
+import argparse
+import http.server
+import json
+import logging
+import math
+import os
+import platform
+import sqlite3
+import sys
+import threading
+import time
+import webbrowser
+from collections import deque
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse, parse_qs
+
+ATLAS_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = ATLAS_ROOT.parent
+sys.path.insert(0, str(ATLAS_ROOT))
+sys.path.insert(0, str(REPO_ROOT))
+
+from atlas.tiles.downloader import download_tiles
+from atlas.tiles.database import TileDatabase
+from atlas.tiles.utils import tile_count_for_bbox, meters_per_pixel
+from vns.evaluation.metrics import summarize_errors
+from vns.runtime.test_flight import TestFlightOptions, TestFlightRunner
+from vns.core.config import list_config_profiles, load_config, resolve_config_path
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+logger = logging.getLogger(__name__)
+
+
+class RecentLogHandler(logging.Handler):
+    """Small in-memory log buffer for the Atlas backend page."""
+
+    def __init__(self, capacity: int = 300) -> None:
+        super().__init__()
+        self.records = deque(maxlen=capacity)
+        self.records_lock = threading.Lock()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            item = {
+                "time": time.strftime("%H:%M:%S", time.localtime(record.created)),
+                "level": record.levelname,
+                "logger": record.name,
+                "thread": record.threadName,
+                "message": record.getMessage(),
+            }
+        except Exception:
+            return
+        with self.records_lock:
+            self.records.append(item)
+
+    def recent(self, limit: int = 120) -> list[dict]:
+        with self.records_lock:
+            return list(self.records)[-limit:]
+
+
+recent_log_handler = RecentLogHandler()
+logging.getLogger().addHandler(recent_log_handler)
+
+PROJECT_ROOT = Path(__file__).parent.parent
+OUTPUT_DIR = PROJECT_ROOT / "data" / "tiles"
+DB_PATH = PROJECT_ROOT / "data" / "tile_db.sqlite"
+ROUTES_PATH = PROJECT_ROOT / "data" / "routes.json"
+
+# Track the current tile download for live progress reporting.
+download_lock = threading.Lock()
+download_state = {
+    "active": False,
+    "done": 0,
+    "total": 0,
+    "downloaded": 0,
+    "total_in_db": 0,
+    "elapsed": 0.0,
+    "zoom": None,
+    "finished": False,
+    "error": None,
+}
+
+
+def _run_download(lat_min, lat_max, lon_min, lon_max, zoom):
+    """Worker thread: download a bbox of tiles, updating download_state live."""
+    import time
+    t0 = time.time()
+
+    def _on_progress(done, total):
+        with download_lock:
+            download_state["done"] = done
+            download_state["total"] = total
+
+    try:
+        results = download_tiles(
+            lat_min=lat_min, lat_max=lat_max,
+            lon_min=lon_min, lon_max=lon_max,
+            zoom=zoom,
+            output_dir=OUTPUT_DIR,
+            source="esri",
+            image_format="png",
+            delay=0.05,
+            overwrite=False,
+            progress_callback=_on_progress,
+        )
+        total_in_db = 0
+        if results:
+            db = TileDatabase(str(DB_PATH))
+            db.insert_tiles(results)
+            total_in_db = db.count()
+        elapsed = time.time() - t0
+        with download_lock:
+            download_state["downloaded"] = len(results)
+            download_state["total_in_db"] = total_in_db
+            download_state["elapsed"] = elapsed
+            download_state["finished"] = True
+            download_state["active"] = False
+        logger.info("API download done: %d tiles in %.1fs, DB total: %d",
+                    len(results), elapsed, total_in_db)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("API download failed")
+        with download_lock:
+            download_state["error"] = str(exc)
+            download_state["finished"] = True
+            download_state["active"] = False
+
+
+class AtlasTestFlightSession:
+    """Small realtime bridge: Atlas commands a VBN runner and stores live events."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.status = "idle"
+        self.events: list[dict] = []
+        self.latest_event: dict | None = None
+        self.error: str | None = None
+        self.config: dict = {}
+        self.thread: threading.Thread | None = None
+        self.stop_requested = False
+        self.started_at: float | None = None
+        self.finished_at: float | None = None
+        self.modules: dict[str, dict] = {}
+        # Set = running, cleared = paused. The worker blocks on this between frames.
+        self.resume_event = threading.Event()
+        self.resume_event.set()
+
+    def start(self, payload: dict) -> tuple[dict, int]:
+        route = _parse_route_payload(payload.get("route"))
+        if len(route) < 2:
+            return {"error": "Route must contain at least two waypoints."}, 400
+        selected_config = str(payload.get("config", "atlas_local"))
+        route_error = _route_config_aoi_error(selected_config, route)
+        if route_error is not None:
+            return {"error": route_error}, 400
+
+        tile_zoom = _parse_optional_int(payload.get("tile_zoom"))
+        if tile_zoom is not None:
+            available_zooms = _available_tile_zooms()
+            if available_zooms and tile_zoom not in available_zooms:
+                return {
+                    "error": (
+                        f"Tile zoom z{tile_zoom} is not available in the Atlas DB. "
+                        f"Available: {', '.join('z' + str(z) for z in available_zooms)}"
+                    )
+                }, 400
+
+        with self.lock:
+            if self.status in {"starting", "running"}:
+                return {"error": "A test flight is already running."}, 409
+
+            self.status = "starting"
+            self.events = []
+            self.latest_event = None
+            self.error = None
+            self.stop_requested = False
+            self.resume_event.set()
+            self.started_at = time.time()
+            self.finished_at = None
+            self.config = {
+                "config": selected_config,
+                "tile_zoom": tile_zoom,
+                "matcher": str(payload.get("matcher", "template")),
+                "duration_s": float(payload.get("duration_s", payload.get("duration", 45.0))),
+                "dt": float(payload.get("dt", 0.1)),
+                "record_hz": float(payload.get("record_hz", 1.0)),
+                "alt_ft": float(payload.get("alt_ft", 500.0)),
+                "fov_deg": float(payload.get("fov_deg", payload.get("fov", 60.0))),
+                "search_radius_m": float(payload.get("search_radius_m", 800.0)),
+                "max_search_radius_m": float(payload.get(
+                    "max_search_radius_m",
+                    payload.get("max_search_radius", payload.get("search_radius_m", 800.0)),
+                )),
+                "min_score": float(payload.get("min_score", 0.3)),
+                "top_k": max(1, int(payload.get("top_k", 0) or 0)) if payload.get("top_k") else None,
+                "speed": max(0.0, float(payload.get("speed", 1.0))),
+                "include_frames": bool(payload.get("include_frames", True)),
+                "include_match_debug": bool(payload.get("include_match_debug", False)),
+                "lightglue_verify": bool(payload.get("lightglue_verify", False)),
+                "show_lightglue_window": bool(payload.get("show_lightglue_window", False)),
+                "lightglue_window_every_n": max(1, int(payload.get("lightglue_window_every_n", 1))),
+                "lightglue_window_wait_ms": max(1, int(payload.get("lightglue_window_wait_ms", 50))),
+                "route_until_complete": bool(payload.get("route_until_complete", False)),
+                "route_points": len(route),
+            }
+            self.modules = {
+                "atlas_session": _module_status("starting", "Received test-flight command"),
+                "route": _module_status("ready", f"{len(route)} waypoints"),
+                "test_flight_runner": _module_status("pending", "Waiting for worker thread"),
+                "tile_database": _module_status("pending", ""),
+                "tile_mosaic": _module_status("pending", ""),
+                "camera_model": _module_status("pending", ""),
+                "simulation_runner": _module_status("pending", ""),
+                "matcher": _module_status("pending", self.config["matcher"]),
+                "runtime_loop": _module_status("pending", ""),
+            }
+
+            options = TestFlightOptions(
+                config=self.config["config"],
+                tile_zoom=self.config["tile_zoom"],
+                matcher=self.config["matcher"],
+                route_waypoints=tuple(route),
+                duration_s=self.config["duration_s"],
+                dt=self.config["dt"],
+                record_hz=self.config["record_hz"],
+                alt_ft=self.config["alt_ft"],
+                fov_deg=self.config["fov_deg"],
+                search_radius_m=self.config["search_radius_m"],
+                max_search_radius_m=self.config["max_search_radius_m"],
+                min_score=self.config["min_score"],
+                top_k=self.config["top_k"],
+                include_frames=self.config["include_frames"],
+                include_match_debug=self.config["include_match_debug"],
+                lightglue_verify=self.config["lightglue_verify"],
+                show_lightglue_window=self.config["show_lightglue_window"],
+                lightglue_window_every_n=self.config["lightglue_window_every_n"],
+                lightglue_window_wait_ms=self.config["lightglue_window_wait_ms"],
+                route_until_complete=self.config["route_until_complete"],
+                no_gate=bool(payload.get("no_gate", True)),
+                use_gpu=bool(payload.get("use_gpu", False)),
+            )
+            self.thread = threading.Thread(
+                target=self._run,
+                args=(options, self.config["speed"]),
+                daemon=True,
+            )
+            self.thread.start()
+
+        logger.info(
+            "Atlas test flight start: matcher=%s tile_zoom=%s route_points=%d record_hz=%.2f",
+            self.config["matcher"],
+            self.config["tile_zoom"] if self.config["tile_zoom"] is not None else "config",
+            len(route),
+            self.config["record_hz"],
+        )
+        return {"ok": True, "status": "starting", "config": self.config}, 202
+
+    def stop(self) -> tuple[dict, int]:
+        with self.lock:
+            self.stop_requested = True
+            if self.status in {"starting", "running", "paused"}:
+                self.status = "stopping"
+        self.resume_event.set()  # wake a paused worker so it observes the stop
+        return {"ok": True, "status": self.status}, 200
+
+    def pause(self) -> tuple[dict, int]:
+        with self.lock:
+            if self.status != "running":
+                return {"error": f"Cannot pause while {self.status}."}, 409
+            self.status = "paused"
+        self.resume_event.clear()
+        return {"ok": True, "status": "paused"}, 200
+
+    def resume(self) -> tuple[dict, int]:
+        with self.lock:
+            if self.status != "paused":
+                return {"error": f"Cannot resume while {self.status}."}, 409
+            self.status = "running"
+        self.resume_event.set()
+        return {"ok": True, "status": "running"}, 200
+
+    def state(self) -> dict:
+        with self.lock:
+            events = list(self.events)
+            elapsed_s = None
+            if self.started_at is not None:
+                end = self.finished_at if self.finished_at is not None else time.time()
+                elapsed_s = max(0.0, end - self.started_at)
+            return {
+                "status": self.status,
+                "event_count": len(events),
+                "latest_event": self.latest_event,
+                "metrics": _metrics_from_event_dicts(events, elapsed_s=elapsed_s),
+                "error": self.error,
+                "config": self.config,
+                "started_at": self.started_at,
+                "finished_at": self.finished_at,
+            }
+
+    def backend_state(self) -> dict:
+        with self.lock:
+            events = list(self.events)
+            elapsed_s = None
+            if self.started_at is not None:
+                end = self.finished_at if self.finished_at is not None else time.time()
+                elapsed_s = max(0.0, end - self.started_at)
+            return {
+                "status": self.status,
+                "event_count": len(events),
+                "latest_event": _compact_event(self.latest_event),
+                "metrics": _metrics_from_event_dicts(events, elapsed_s=elapsed_s),
+                "error": self.error,
+                "config": dict(self.config),
+                "started_at": self.started_at,
+                "finished_at": self.finished_at,
+                "modules": dict(self.modules),
+                "thread_alive": bool(self.thread and self.thread.is_alive()),
+            }
+
+    def events_since(self, index: int) -> dict:
+        with self.lock:
+            start = max(0, min(index, len(self.events)))
+            return {
+                "status": self.status,
+                "events": self.events[start:],
+                "next_index": len(self.events),
+                "error": self.error,
+            }
+
+    def _run(self, options: TestFlightOptions, speed: float) -> None:
+        previous_t: float | None = None
+        try:
+            self._set_module("test_flight_runner", "initializing", "Constructing VBN runtime")
+            runner = TestFlightRunner(options)
+            with self.lock:
+                self.status = "running"
+                self.modules.update({
+                    "atlas_session": _module_status("running", "Streaming VBN events"),
+                    "test_flight_runner": _module_status("ready", "Runtime constructed"),
+                    "tile_database": _module_status("ready", str(runner.db.db_path)),
+                    "tile_mosaic": _module_status(
+                        "ready",
+                        f"z{runner.mosaic.zoom} {runner.mosaic.image.shape[1]}x{runner.mosaic.image.shape[0]}",
+                    ),
+                    "camera_model": _module_status(
+                        "ready",
+                        f"fov={options.fov_deg:g} output=224 attitude_warp={not options.no_attitude_warp}",
+                    ),
+                    "simulation_runner": _module_status(
+                        "ready",
+                        f"{type(runner.sim_bundle.runner).__name__}, {len(runner.sim_bundle.waypoints)} waypoints",
+                    ),
+                    "matcher": _module_status("ready", runner.matcher_bundle.mode),
+                    "runtime_loop": _module_status("running", "Waiting for first frame"),
+                })
+
+            for event in runner.iter_events():
+                with self.lock:
+                    if self.stop_requested:
+                        self.status = "stopped"
+                        break
+
+                # Block here while paused (no new frames computed) until resumed/stopped.
+                while not self.resume_event.wait(timeout=0.2):
+                    if self.stop_requested:
+                        break
+                with self.lock:
+                    if self.stop_requested:
+                        self.status = "stopped"
+                        break
+
+                data = event.to_dict()
+                with self.lock:
+                    self.events.append(data)
+                    self.latest_event = data
+                    self.modules["runtime_loop"] = _module_status(
+                        "running",
+                        f"frame {event.frame_index + 1}/{event.total_frames} status={event.status}",
+                    )
+                    self.modules["matcher"] = _module_status(
+                        "running",
+                        f"{event.matcher} status={event.status}",
+                    )
+
+                if previous_t is not None and speed > 0.0:
+                    delay = max(0.0, (event.t_sec - previous_t) / speed)
+                    time.sleep(min(delay, 2.0))
+                previous_t = event.t_sec
+
+            with self.lock:
+                if self.status not in {"stopped", "stopping"}:
+                    self.status = "finished"
+                elif self.status == "stopping":
+                    self.status = "stopped"
+                self.finished_at = time.time()
+                self.modules["runtime_loop"] = _module_status(self.status, f"{len(self.events)} frames")
+                self.modules["atlas_session"] = _module_status(self.status, "Test flight ended")
+            logger.info("Atlas test flight %s: frames=%d", self.status, len(self.events))
+        except Exception as exc:
+            logger.exception("Atlas test flight failed")
+            with self.lock:
+                self.status = "failed"
+                self.error = str(exc)
+                self.finished_at = time.time()
+                self.modules["test_flight_runner"] = _module_status("failed", str(exc))
+                self.modules["runtime_loop"] = _module_status("failed", str(exc))
+
+    def _set_module(self, name: str, status: str, detail: str) -> None:
+        with self.lock:
+            self.modules[name] = _module_status(status, detail)
+
+
+def _module_status(status: str, detail: str) -> dict:
+    return {
+        "status": status,
+        "detail": detail,
+        "updated_at": time.time(),
+    }
+
+
+def _parse_route_payload(data) -> list[tuple[float, float]]:
+    if isinstance(data, dict):
+        if "route" in data:
+            return _parse_route_payload(data["route"])
+        if "waypoints" in data:
+            return _parse_route_payload(data["waypoints"])
+
+    if not isinstance(data, list):
+        return []
+
+    route = []
+    for item in data:
+        if isinstance(item, dict):
+            lat = item.get("lat")
+            lon = item.get("lon", item.get("lng"))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            lat, lon = item[0], item[1]
+        else:
+            continue
+        try:
+            route.append((float(lat), float(lon)))
+        except (TypeError, ValueError):
+            continue
+    return route
+
+
+def _parse_optional_int(value) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _route_config_aoi_error(
+    config_name: str,
+    route: list[tuple[float, float]],
+    *,
+    margin_deg: float = 0.005,
+) -> str | None:
+    """Return an API-friendly error when the route is outside the selected dataset."""
+    try:
+        cfg = load_config(resolve_config_path(config_name))
+    except Exception as exc:  # noqa: BLE001 - keep API response actionable
+        return f"Could not load selected dataset config '{config_name}': {exc}"
+
+    aoi = cfg.get("area_of_interest", {})
+    required = ("lat_min", "lat_max", "lon_min", "lon_max")
+    if not all(key in aoi for key in required):
+        return None
+
+    route_lats = [lat for lat, _ in route]
+    route_lons = [lon for _, lon in route]
+    route_bounds = (
+        min(route_lats),
+        max(route_lats),
+        min(route_lons),
+        max(route_lons),
+    )
+    aoi_bounds = (
+        float(aoi["lat_min"]),
+        float(aoi["lat_max"]),
+        float(aoi["lon_min"]),
+        float(aoi["lon_max"]),
+    )
+    outside = (
+        route_bounds[0] < aoi_bounds[0] - margin_deg
+        or route_bounds[1] > aoi_bounds[1] + margin_deg
+        or route_bounds[2] < aoi_bounds[2] - margin_deg
+        or route_bounds[3] > aoi_bounds[3] + margin_deg
+    )
+    if not outside:
+        return None
+
+    return (
+        "Route is outside the selected dataset AOI. "
+        f"dataset={config_name} "
+        f"AOI lat={aoi_bounds[0]:.4f}..{aoi_bounds[1]:.4f} "
+        f"lon={aoi_bounds[2]:.4f}..{aoi_bounds[3]:.4f}; "
+        f"route lat={route_bounds[0]:.4f}..{route_bounds[1]:.4f} "
+        f"lon={route_bounds[2]:.4f}..{route_bounds[3]:.4f}. "
+        "Select a matching dataset or prepare an index for this route area."
+    )
+
+
+def _metrics_from_event_dicts(events: list[dict], elapsed_s: float | None = None) -> dict:
+    errors = [float(event["error_m"]) for event in events if event.get("error_m") is not None]
+    skipped = sum(1 for event in events if str(event.get("status", "")).startswith("skipped"))
+    held = sum(
+        1
+        for event in events
+        if event.get("estimated_position") is None
+        and not str(event.get("status", "")).startswith("skipped")
+    )
+    summary = summarize_errors(
+        errors,
+        total_frames=len(events),
+        skipped_frames=skipped,
+        held_frames=held,
+        elapsed_s=elapsed_s,
+    )
+
+    def finite(value):
+        if value is None or not math.isfinite(value):
+            return None
+        return float(value)
+
+    return {
+        "total_frames": summary.total_frames,
+        "valid_frames": summary.valid_frames,
+        "skipped_frames": summary.skipped_frames,
+        "held_frames": summary.held_frames,
+        "mean_error_m": finite(summary.mean_error_m),
+        "cep50_m": finite(summary.cep50_m),
+        "cep90_m": finite(summary.cep90_m),
+        "cep95_m": finite(summary.cep95_m),
+        "max_error_m": finite(summary.max_error_m),
+        "under_100m_pct": summary.under_100m_pct,
+        "under_300m_pct": summary.under_300m_pct,
+        "fps": finite(summary.fps),
+    }
+
+
+def _compact_event(event: dict | None) -> dict | None:
+    if not event:
+        return None
+    compact = {
+        key: value
+        for key, value in event.items()
+        if key not in {"camera_frame_b64", "matcher_debug"}
+    }
+    debug = event.get("matcher_debug")
+    if isinstance(debug, dict):
+        compact["matcher_debug"] = {
+            key: value
+            for key, value in debug.items()
+            if not key.endswith("_b64")
+        }
+    return compact
+
+
+def _tile_db_summary() -> dict:
+    if not DB_PATH.exists():
+        return {
+            "path": str(DB_PATH),
+            "exists": False,
+            "total_tiles": 0,
+            "zoom_levels": [],
+            "regions": 0,
+            "size_mb": 0.0,
+        }
+
+    by_zoom = get_tile_bounds(str(DB_PATH))
+    return {
+        "path": str(DB_PATH),
+        "exists": True,
+        "total_tiles": sum(len(info["tiles"]) for info in by_zoom.values()),
+        "zoom_levels": sorted(by_zoom.keys()),
+        "regions": len(cluster_regions(by_zoom)),
+        "size_mb": round(DB_PATH.stat().st_size / (1024 * 1024), 2),
+    }
+
+
+def _available_tile_zooms(path: Path | str = DB_PATH) -> list[int]:
+    db_path = Path(path)
+    if not db_path.exists():
+        return []
+    return sorted(get_tile_bounds(str(db_path)).keys())
+
+
+def tile_zooms_response(path: Path | str = DB_PATH) -> dict:
+    db_path = Path(path)
+    if not db_path.exists():
+        return {"zooms": []}
+    by_zoom = get_tile_bounds(str(db_path))
+    return {
+        "zooms": [
+            {"zoom": int(zoom), "count": len(info["tiles"])}
+            for zoom, info in sorted(by_zoom.items())
+        ]
+    }
+
+
+def low_rate_query_response(payload: dict) -> tuple[dict, int]:
+    """Run a low-rate descriptor query from Atlas."""
+    try:
+        from vns.cli.query_low_rate import query_image
+
+        result = query_image(
+            config=str(payload.get("config", "atlas_local_dinov3_vlad")),
+            image_path=str(payload.get("image", "")),
+            top_k=int(payload.get("top_k", 5)),
+            device=payload.get("device") or None,
+            use_gpu=bool(payload.get("use_gpu", False)),
+        )
+    except FileNotFoundError as exc:
+        return {"error": str(exc)}, 404
+    except Exception as exc:  # noqa: BLE001 - return API-friendly error
+        logger.exception("Low-rate query failed")
+        return {"error": str(exc)}, 500
+    return result, 200
+
+
+def backend_status() -> dict:
+    route_library = load_route_library()
+    return {
+        "server": {
+            "pid": os.getpid(),
+            "cwd": str(REPO_ROOT),
+            "python": sys.version.split()[0],
+            "platform": platform.platform(),
+            "threads": [
+                {
+                    "name": thread.name,
+                    "ident": thread.ident,
+                    "daemon": thread.daemon,
+                    "alive": thread.is_alive(),
+                }
+                for thread in threading.enumerate()
+            ],
+        },
+        "atlas": {
+            "db": _tile_db_summary(),
+            "routes": len(route_library["routes"]),
+            "routes_path": str(ROUTES_PATH),
+            "tiles_dir": str(OUTPUT_DIR),
+        },
+        "test_flight": test_flight_session.backend_state(),
+        "logs": recent_log_handler.recent(),
+    }
+
+
+test_flight_session = AtlasTestFlightSession()
+
+
+def load_route_library(path: Path | str | None = None) -> dict:
+    route_path = Path(path or ROUTES_PATH)
+    if not route_path.exists():
+        return {"routes": []}
+    try:
+        data = json.loads(route_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {"routes": []}
+    routes = data.get("routes", []) if isinstance(data, dict) else []
+    normalized = []
+    for route in routes:
+        entry = _normalize_route_entry(route)
+        if entry:
+            normalized.append(entry)
+    return {"routes": normalized}
+
+
+def save_route_library(data: dict, path: Path | str | None = None) -> None:
+    route_path = Path(path or ROUTES_PATH)
+    route_path.parent.mkdir(parents=True, exist_ok=True)
+    route_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def save_named_route(name: str, points: list[tuple[float, float]]) -> dict:
+    name = name.strip()
+    if not name:
+        raise ValueError("Route name is required.")
+    if len(points) < 2:
+        raise ValueError("Route must contain at least two waypoints.")
+
+    library = load_route_library()
+    route = {
+        "name": name,
+        "points": [{"lat": lat, "lon": lon} for lat, lon in points],
+        "updated_at": time.time(),
+    }
+    routes = [entry for entry in library["routes"] if entry["name"] != name]
+    routes.append(route)
+    routes.sort(key=lambda item: item["name"].lower())
+    library["routes"] = routes
+    save_route_library(library)
+    return route
+
+
+def delete_named_route(name: str) -> bool:
+    library = load_route_library()
+    before = len(library["routes"])
+    library["routes"] = [entry for entry in library["routes"] if entry["name"] != name]
+    save_route_library(library)
+    return len(library["routes"]) != before
+
+
+def get_named_route(name: str) -> dict | None:
+    for route in load_route_library()["routes"]:
+        if route["name"] == name:
+            return route
+    return None
+
+
+def find_route_by_name(name: str, regions: list[dict] | None = None) -> dict | None:
+    for route in routes_response(regions)["routes"]:
+        if route["name"] == name:
+            return route
+    return None
+
+
+def default_route_from_regions(regions: list[dict]) -> dict | None:
+    if not regions:
+        return None
+
+    region = max(regions, key=lambda r: (int(r["zoom"]), int(r["count"])))
+    lat_min = float(region["lat_min"])
+    lat_max = float(region["lat_max"])
+    lon_min = float(region["lon_min"])
+    lon_max = float(region["lon_max"])
+    lat_span = max(0.0, lat_max - lat_min)
+    lon_span = max(0.0, lon_max - lon_min)
+
+    inset_lat = min(lat_span * 0.15, 0.01)
+    inset_lon = min(lon_span * 0.15, 0.01)
+    if lon_span >= lat_span:
+        mid_lat = (lat_min + lat_max) / 2.0
+        points = [
+            {"lat": mid_lat, "lon": lon_min + inset_lon},
+            {"lat": mid_lat, "lon": lon_max - inset_lon},
+        ]
+    else:
+        mid_lon = (lon_min + lon_max) / 2.0
+        points = [
+            {"lat": lat_min + inset_lat, "lon": mid_lon},
+            {"lat": lat_max - inset_lat, "lon": mid_lon},
+        ]
+
+    return {
+        "name": "Default Line",
+        "readonly": True,
+        "points": points,
+        "region": {
+            "zoom": int(region["zoom"]),
+            "count": int(region["count"]),
+        },
+    }
+
+
+def routes_response(regions: list[dict] | None = None) -> dict:
+    if regions is None:
+        regions = cluster_regions(get_tile_bounds(str(DB_PATH)))
+    library = load_route_library()
+    routes = []
+    default_route = default_route_from_regions(regions)
+    if default_route:
+        routes.append(default_route)
+    routes.extend(library["routes"])
+    return {"routes": routes}
+
+
+def _normalize_route_entry(data) -> dict | None:
+    if not isinstance(data, dict):
+        return None
+    name = str(data.get("name", "")).strip()
+    points = _parse_route_payload(data.get("points"))
+    if not name or len(points) < 2:
+        return None
+    return {
+        "name": name,
+        "points": [{"lat": lat, "lon": lon} for lat, lon in points],
+        "updated_at": data.get("updated_at"),
+    }
+
+
+def get_tile_bounds(db_path: str) -> dict:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT zoom, tx, ty, lat_center, lon_center, image_path FROM tiles ORDER BY zoom, tx, ty"
+    ).fetchall()
+    conn.close()
+
+    by_zoom = {}
+    for r in rows:
+        z = r["zoom"]
+        if z not in by_zoom:
+            by_zoom[z] = {"tiles": [], "lat_min": 90, "lat_max": -90, "lon_min": 180, "lon_max": -180}
+        by_zoom[z]["tiles"].append({
+            "tx": r["tx"], "ty": r["ty"],
+            "lat": r["lat_center"], "lon": r["lon_center"],
+        })
+        by_zoom[z]["lat_min"] = min(by_zoom[z]["lat_min"], r["lat_center"])
+        by_zoom[z]["lat_max"] = max(by_zoom[z]["lat_max"], r["lat_center"])
+        by_zoom[z]["lon_min"] = min(by_zoom[z]["lon_min"], r["lon_center"])
+        by_zoom[z]["lon_max"] = max(by_zoom[z]["lon_max"], r["lon_center"])
+
+    return by_zoom
+
+
+def cluster_regions(by_zoom):
+    regions = []
+    for z, info in sorted(by_zoom.items()):
+        tiles = info["tiles"]
+        visited = [False] * len(tiles)
+        for i, t in enumerate(tiles):
+            if visited[i]:
+                continue
+            cluster = [t]
+            visited[i] = True
+            for j in range(i + 1, len(tiles)):
+                if visited[j]:
+                    continue
+                if abs(t["lat"] - tiles[j]["lat"]) < 2 and abs(t["lon"] - tiles[j]["lon"]) < 2:
+                    cluster.append(tiles[j])
+                    visited[j] = True
+            lats = [c["lat"] for c in cluster]
+            lons = [c["lon"] for c in cluster]
+            regions.append({
+                "zoom": z, "count": len(cluster),
+                "lat_min": min(lats), "lat_max": max(lats),
+                "lon_min": min(lons), "lon_max": max(lons),
+                "center": [(min(lats) + max(lats)) / 2, (min(lons) + max(lons)) / 2],
+            })
+    return regions
+
+
+def resolve_tile_image_path(db_path: str, z: int, x: int, y: int) -> Path | None:
+    standard_path = PROJECT_ROOT / "data" / "tiles" / str(z) / str(x) / f"{y}.png"
+    if standard_path.exists():
+        return standard_path
+
+    db_file = Path(db_path)
+    if not db_file.exists():
+        return None
+
+    try:
+        db = TileDatabase(db_file)
+        row = db.get_tile(z, x, y)
+    except sqlite3.Error:
+        return None
+
+    if not row:
+        return None
+
+    raw_path = Path(row["image_path"])
+    candidates = [
+        raw_path,
+        REPO_ROOT / raw_path,
+        PROJECT_ROOT / raw_path,
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _tile_content_type(path: Path) -> str:
+    if path.suffix.lower() in {".jpg", ".jpeg"}:
+        return "image/jpeg"
+    if path.suffix.lower() == ".webp":
+        return "image/webp"
+    return "image/png"
+
+
+def _map_defaults(db_path: str) -> dict[str, Any]:
+    by_zoom = get_tile_bounds(db_path)
+    if not by_zoom:
+        return {
+            "center_lat": 20.0,
+            "center_lon": 0.0,
+            "min_tile_zoom": 1,
+            "max_tile_zoom": 19,
+        }
+
+    all_lats, all_lons = [], []
+    for info in by_zoom.values():
+        all_lats.extend([info["lat_min"], info["lat_max"]])
+        all_lons.extend([info["lon_min"], info["lon_max"]])
+    return {
+        "center_lat": sum(all_lats) / len(all_lats),
+        "center_lon": sum(all_lons) / len(all_lons),
+        "min_tile_zoom": min(by_zoom.keys()),
+        "max_tile_zoom": max(by_zoom.keys()),
+    }
+
+
+def make_match_detail_html(db_path: str) -> str:
+    defaults = _map_defaults(db_path)
+    html = """<!DOCTYPE html>
+<html>
+<head>
+<title>Atlas Match Detail</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #060a0d; color: #d7e3ea;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px; overflow: hidden;
+  }
+  header {
+    height: 44px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; background: #0b141b; border-bottom: 1px solid #16303d;
+  }
+  header h1 { margin: 0; color: #00e5ff; font-size: 16px; }
+  header a { color: #8bc34a; text-decoration: none; }
+  #layout {
+    height: calc(100vh - 44px); display: grid;
+    grid-template-columns: minmax(520px, 48vw) minmax(0, 1fr);
+    min-height: 0;
+  }
+  #camera-side {
+    min-width: 0; min-height: 0; display: grid;
+    grid-template-rows: 34px minmax(0, 1fr) 34px 240px;
+    border-right: 1px solid #16303d; background: #080d12;
+  }
+  #map-side {
+    min-width: 0; min-height: 0; display: grid;
+    grid-template-rows: minmax(0, 1fr) 170px;
+    overflow: hidden;
+  }
+  .title {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; color: #00e5ff; border-bottom: 1px solid #16303d;
+    background: #0d1820; font-weight: bold;
+  }
+  #camera-box, #crop-box {
+    min-height: 0; display: flex; align-items: center; justify-content: center;
+    background: #030507; border-bottom: 1px solid #16303d; overflow: hidden;
+  }
+  #match-box {
+    min-height: 0; display: flex; align-items: center; justify-content: center;
+    background: #030507; border-bottom: 1px solid #16303d; overflow: hidden; padding: 8px;
+  }
+  #match-img {
+    max-width: 100%; max-height: 100%; object-fit: contain; image-rendering: auto;
+  }
+  #thumb-row {
+    min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+    padding: 8px; background: #080a0c; overflow: hidden;
+  }
+  .thumb {
+    min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center;
+    border: 1px solid #16303d; background: #030507; overflow: hidden;
+  }
+  .thumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  #camera-thumb-img { transform: rotate(-90deg); transform-origin: center center; }
+  #map { min-width: 0; min-height: 0; position: relative; z-index: 0; }
+  #info {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px;
+    padding: 10px; border-top: 1px solid #16303d; background: #0b1117;
+    overflow-y: auto; position: relative; z-index: 1; min-height: 170px;
+  }
+  .metric {
+    min-width: 0; border-left: 2px solid #244553; padding-left: 9px;
+    color: #8ea0aa; overflow-wrap: anywhere;
+  }
+  .metric b { display: block; color: #fff; margin-top: 3px; font-size: 14px; }
+  .legend {
+    position: absolute; z-index: 900; right: 10px; top: 54px;
+    background: rgba(5, 8, 11, 0.88); border: 1px solid #16303d;
+    padding: 8px 10px; border-radius: 6px;
+  }
+  .legend div { margin: 4px 0; }
+  .swatch {
+    display: inline-block; width: 12px; height: 12px; margin-right: 6px;
+    vertical-align: -2px; border: 1px solid rgba(255,255,255,0.65);
+  }
+  #empty {
+    color: #62727c; text-align: center; padding: 20px;
+  }
+  #match-empty {
+    color: #62727c; text-align: center; padding: 20px;
+  }
+  @media (max-width: 900px) {
+    body { overflow: auto; }
+    #layout { height: auto; min-height: calc(100vh - 44px); grid-template-columns: 1fr; }
+    #camera-side { min-height: 80vh; }
+    #map-side { min-height: 80vh; }
+    #camera-side { border-right: 0; }
+    #info { grid-template-columns: 1fr 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Atlas Match Detail</h1>
+  <div><span id="status">waiting</span> · <a href="/">map</a> · <a href="/backend">backend</a></div>
+</header>
+<div id="layout">
+  <div id="camera-side">
+    <div class="title"><span>Camera / Compared Map Matches</span><span id="frame-label">-</span></div>
+    <div id="match-box"><div id="match-empty">waiting for LightGlue match lines</div><img id="match-img" alt="" style="display:none;"></div>
+    <div class="title"><span>Reference Views</span><span id="crop-label">-</span></div>
+    <div id="thumb-row">
+      <div class="thumb"><div id="empty">camera waiting</div><img id="camera-thumb-img" alt="" style="display:none;"></div>
+      <div class="thumb"><img id="crop-thumb-img" alt="" style="display:none;"></div>
+    </div>
+  </div>
+  <div id="map-side">
+    <div id="map"></div>
+    <div id="info"></div>
+  </div>
+</div>
+<div class="legend">
+  <div><span class="swatch" style="background:#00e676;"></span>truth</div>
+  <div><span class="swatch" style="background:#ff5252;"></span>VBN estimate</div>
+  <div><span class="swatch" style="background:rgba(0,229,255,0.35);"></span>camera footprint</div>
+  <div><span class="swatch" style="background:rgba(255,82,170,0.30);"></span>matched footprint</div>
+  <div><span class="swatch" style="background:rgba(255,213,79,0.35);"></span>search/compare area</div>
+</div>
+<script>
+var map = L.map('map').setView([__CENTER_LAT__, __CENTER_LON__], 14);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '&copy; OSM'
+}).addTo(map);
+var customTiles = L.tileLayer('/tiles/{z}/{x}/{y}.png', {
+  maxZoom: 19, minZoom: __MIN_TILE_ZOOM__, maxNativeZoom: __MAX_TILE_ZOOM__,
+  tms: false, opacity: 0.95, attribution: 'VNS Tiles'
+}).addTo(map);
+customTiles.bringToFront();
+
+var truthMarker = null;
+var estimateMarker = null;
+var footprintLayer = null;
+var estimatedFootprintLayer = null;
+var cropLayer = null;
+var errorLine = null;
+
+function markerIcon(color) {
+  return L.divIcon({
+    className: '',
+    html: '<div style="width:15px;height:15px;border-radius:50%;background:' + color +
+      ';border:2px solid #071014;box-shadow:0 0 0 2px rgba(255,255,255,0.7);"></div>',
+    iconSize: [19, 19],
+    iconAnchor: [9, 9]
+  });
+}
+
+function meters(value) {
+  if (value === null || value === undefined || !isFinite(value)) return '-';
+  return value >= 1000 ? (value / 1000).toFixed(2) + ' km' : value.toFixed(1) + ' m';
+}
+
+function coord(pos) {
+  if (!pos) return '-';
+  return pos.lat.toFixed(6) + ', ' + pos.lon.toFixed(6);
+}
+
+function cropSizeText(debug) {
+  if (!debug || !debug.mosaic_crop_size || debug.mosaic_crop_size.length < 2) return '-';
+  return Math.round(debug.mosaic_crop_size[0]) + ' x ' + Math.round(debug.mosaic_crop_size[1]) + ' px';
+}
+
+function metric(label, value) {
+  return '<div class="metric">' + label + '<b>' + value + '</b></div>';
+}
+
+function setImage(id, b64, format) {
+  var img = document.getElementById(id);
+  if (!b64) {
+    img.style.display = 'none';
+    return;
+  }
+  img.src = 'data:image/' + (format || 'jpeg').toLowerCase() + ';base64,' + b64;
+  img.style.display = 'block';
+}
+
+function updateMap(ev) {
+  if (ev.footprint && ev.footprint.length) {
+    var footprint = ev.footprint.map(function(p) { return [p.lat, p.lon]; });
+    if (footprintLayer) map.removeLayer(footprintLayer);
+    footprintLayer = L.polygon(footprint, {
+      color: '#00e5ff',
+      weight: 2,
+      opacity: 1.0,
+      fillColor: '#00e5ff',
+      fillOpacity: 0.16,
+      interactive: true
+    }).addTo(map).bringToFront().bindTooltip('camera footprint');
+  }
+
+  if (ev.true_position) {
+    var truth = [ev.true_position.lat, ev.true_position.lon];
+    if (!truthMarker) truthMarker = L.marker(truth, {icon: markerIcon('#00e676')}).addTo(map).bindTooltip('truth');
+    else truthMarker.setLatLng(truth);
+  }
+
+  if (ev.estimated_position) {
+    var est = [ev.estimated_position.lat, ev.estimated_position.lon];
+    if (!estimateMarker) estimateMarker = L.marker(est, {icon: markerIcon('#ff5252')}).addTo(map).bindTooltip('VBN estimate');
+    else estimateMarker.setLatLng(est);
+    if (ev.true_position) {
+      if (errorLine) map.removeLayer(errorLine);
+      errorLine = L.polyline([[ev.true_position.lat, ev.true_position.lon], est], {
+        color: '#ff5252', weight: 2, dashArray: '5,5'
+      }).addTo(map);
+    }
+  }
+
+  if (ev.estimated_footprint && ev.estimated_footprint.length) {
+    var estimatedFootprint = ev.estimated_footprint.map(function(p) { return [p.lat, p.lon]; });
+    if (estimatedFootprintLayer) map.removeLayer(estimatedFootprintLayer);
+    estimatedFootprintLayer = L.polygon(estimatedFootprint, {
+      color: '#ff52aa',
+      weight: 2,
+      opacity: 0.95,
+      fillColor: '#ff52aa',
+      fillOpacity: 0.14,
+      interactive: true
+    }).addTo(map).bringToFront().bindTooltip('matched camera footprint');
+  }
+
+  var debug = ev.matcher_debug || {};
+  var bounds = debug.mosaic_crop_bounds;
+  if (bounds && bounds.polygon && bounds.polygon.length) {
+    var poly = bounds.polygon.map(function(p) { return [p.lat, p.lon]; });
+    if (cropLayer) map.removeLayer(cropLayer);
+    cropLayer = L.polygon(poly, {
+      color: '#ffd54f',
+      weight: 2,
+      opacity: 1.0,
+      fillColor: '#ffd54f',
+      fillOpacity: 0.18,
+      interactive: true
+    }).addTo(map).bringToBack().bindTooltip('search/compare area ' + cropSizeText(debug));
+    if (footprintLayer) footprintLayer.bringToFront();
+  }
+
+  var fit = [];
+  if (ev.true_position) fit.push([ev.true_position.lat, ev.true_position.lon]);
+  if (ev.estimated_position) fit.push([ev.estimated_position.lat, ev.estimated_position.lon]);
+  if (ev.footprint) ev.footprint.forEach(function(p) { fit.push([p.lat, p.lon]); });
+  if (ev.estimated_footprint) ev.estimated_footprint.forEach(function(p) { fit.push([p.lat, p.lon]); });
+  if (bounds && bounds.polygon) bounds.polygon.forEach(function(p) { fit.push([p.lat, p.lon]); });
+  if (fit.length) map.fitBounds(fit, {padding: [40, 40], maxZoom: 17});
+}
+
+function updateInfo(state, ev) {
+  var debug = ev.matcher_debug || {};
+  document.getElementById('info').innerHTML =
+    metric('Status', state.status || '-') +
+    metric('Frame', (ev.frame_index + 1) + ' / ' + ev.total_frames + ' @ ' + ev.t_sec.toFixed(1) + 's') +
+    metric('Camera sees', coord(ev.true_position)) +
+    metric('Compared area', debug.mosaic_crop_bounds ? cropSizeText(debug) + ' shown in yellow' : '-') +
+    metric('Truth', coord(ev.true_position)) +
+    metric('VBN estimate', coord(ev.estimated_position)) +
+    metric('Matched footprint', ev.estimated_footprint ? 'shown in pink' : '-') +
+    metric('Error', meters(ev.error_m)) +
+    metric('Matcher status', ev.matcher + ' / ' + ev.status) +
+    metric('Matches', debug.n_matches === undefined ? '-' : debug.n_matches) +
+    metric('Inliers', debug.n_inliers === undefined ? '-' : debug.n_inliers);
+}
+
+function update(state) {
+  document.getElementById('status').textContent = state.status || 'idle';
+  var ev = state.latest_event;
+  if (!ev) return;
+  document.getElementById('frame-label').textContent = '#' + (ev.frame_index + 1);
+  setImage('camera-thumb-img', ev.camera_frame_b64, ev.camera_frame_format);
+  document.getElementById('empty').style.display = ev.camera_frame_b64 ? 'none' : 'block';
+  var debug = ev.matcher_debug || {};
+  setImage('crop-thumb-img', debug.mosaic_crop_b64, debug.mosaic_crop_format);
+  setImage('match-img', debug.match_viz_b64, debug.match_viz_format);
+  document.getElementById('match-empty').style.display = debug.match_viz_b64 ? 'none' : 'block';
+  document.getElementById('crop-label').textContent = debug.mosaic_crop_bounds ? cropSizeText(debug) : '-';
+  updateMap(ev);
+  updateInfo(state, ev);
+}
+
+function poll() {
+  fetch('/api/test-flight/state')
+    .then(function(r) { return r.json(); })
+    .then(update)
+    .catch(function(err) { document.getElementById('status').textContent = 'poll error: ' + err; });
+}
+
+function isTypingTarget(target) {
+  if (!target) return false;
+  var tag = (target.tagName || '').toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+}
+
+function togglePauseFromDetail() {
+  var statusText = document.getElementById('status').textContent || '';
+  var endpoint = statusText === 'paused' ? '/api/test-flight/resume' : '/api/test-flight/pause';
+  fetch(endpoint, { method: 'POST' })
+    .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, data: d }; }); })
+    .then(function(res) {
+      if (!res.ok) return;
+      poll();
+    });
+}
+
+document.addEventListener('keydown', function(e) {
+  if (e.code !== 'Space') return;
+  if (isTypingTarget(e.target)) return;
+  var statusText = document.getElementById('status').textContent || '';
+  if (['running', 'paused'].indexOf(statusText) < 0) return;
+  e.preventDefault();
+  togglePauseFromDetail();
+});
+
+poll();
+setInterval(poll, 500);
+setTimeout(function() { map.invalidateSize(); }, 100);
+</script>
+</body>
+</html>"""
+    return (
+        html
+        .replace("__CENTER_LAT__", f"{defaults['center_lat']:.8f}")
+        .replace("__CENTER_LON__", f"{defaults['center_lon']:.8f}")
+        .replace("__MIN_TILE_ZOOM__", str(defaults["min_tile_zoom"]))
+        .replace("__MAX_TILE_ZOOM__", str(defaults["max_tile_zoom"]))
+    )
+
+
+def make_backend_html() -> str:
+    return """<!DOCTYPE html>
+<html>
+<head>
+<title>Atlas Backend Monitor</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #070b10; color: #d7e3ea;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+  }
+  header {
+    height: 48px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; border-bottom: 1px solid #16303d; background: #0b141b;
+  }
+  header h1 { margin: 0; font-size: 16px; color: #00e5ff; }
+  header a { color: #8bc34a; text-decoration: none; }
+  main {
+    display: grid; grid-template-columns: 1.1fr 1fr; gap: 12px;
+    padding: 12px; min-height: calc(100vh - 48px);
+  }
+  section {
+    border: 1px solid #16303d; background: #0b1117; border-radius: 6px;
+    min-height: 120px; overflow: hidden;
+  }
+  section h2 {
+    margin: 0; padding: 9px 11px; font-size: 13px; color: #00e5ff;
+    border-bottom: 1px solid #16303d; background: #0d1820;
+  }
+  .content { padding: 10px 11px; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .stat { color: #8ea0aa; margin: 4px 0; overflow-wrap: anywhere; }
+  .stat b { color: #fff; }
+  .module {
+    display: grid; grid-template-columns: 150px 88px 1fr; gap: 8px;
+    padding: 7px 0; border-bottom: 1px solid #142631;
+  }
+  .module:last-child { border-bottom: 0; }
+  .pill {
+    display: inline-block; width: fit-content; min-width: 70px; text-align: center;
+    padding: 2px 7px; border-radius: 999px; border: 1px solid #344b57; color: #d7e3ea;
+  }
+  .ready, .running, .finished { border-color: #2e7d32; color: #8bc34a; }
+  .starting, .initializing, .pending { border-color: #8a6d1b; color: #ffd54f; }
+  .failed, .error { border-color: #8b2b2b; color: #ff6e6e; }
+  .stopped, .stopping { border-color: #555; color: #bbb; }
+  pre {
+    margin: 0; padding: 10px 11px; white-space: pre-wrap; overflow-wrap: anywhere;
+    color: #cfe1e8;
+  }
+  #logs {
+    height: 520px; overflow-y: auto; background: #060a0e;
+    font-size: 12px; line-height: 1.35;
+  }
+  .log {
+    display: grid; grid-template-columns: 68px 60px minmax(90px, 145px) minmax(0, 1fr);
+    gap: 8px; align-items: start;
+    padding: 6px 8px; border-bottom: 1px solid #111d25;
+    min-height: 28px;
+  }
+  .log span {
+    min-width: 0; overflow-wrap: anywhere; word-break: break-word;
+  }
+  .log-message {
+    white-space: pre-wrap;
+  }
+  .INFO { color: #8bc34a; }
+  .WARNING { color: #ffd54f; }
+  .ERROR, .CRITICAL { color: #ff6e6e; }
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; }
+    .grid { grid-template-columns: 1fr; }
+    .module { grid-template-columns: 1fr; }
+    .log { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Atlas Backend Monitor</h1>
+  <div><span id="refresh-state">refreshing</span> · <a href="/">map</a></div>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>Runtime</h2>
+      <div class="content grid" id="runtime"></div>
+    </section>
+    <section style="margin-top:12px;">
+      <h2>Modules</h2>
+      <div class="content" id="modules"></div>
+    </section>
+    <section style="margin-top:12px;">
+      <h2>Latest Event</h2>
+      <pre id="event">waiting</pre>
+    </section>
+  </div>
+  <div>
+    <section>
+      <h2>Server / Data</h2>
+      <div class="content grid" id="server"></div>
+    </section>
+    <section style="margin-top:12px;">
+      <h2>Logs</h2>
+      <div id="logs"></div>
+    </section>
+  </div>
+</main>
+<script>
+function fmt(value) {
+  if (value === null || value === undefined || value === '') return '-';
+  if (typeof value === 'number') return Number.isInteger(value) ? String(value) : value.toFixed(2);
+  if (Array.isArray(value)) return value.join(', ');
+  return String(value);
+}
+
+function stat(label, value) {
+  return '<div class="stat">' + label + ': <b>' + fmt(value) + '</b></div>';
+}
+
+function update(data) {
+  var tf = data.test_flight || {};
+  var metrics = tf.metrics || {};
+  var atlas = data.atlas || {};
+  var db = atlas.db || {};
+  var server = data.server || {};
+
+  document.getElementById('runtime').innerHTML =
+    stat('Status', tf.status) +
+    stat('Thread alive', tf.thread_alive) +
+    stat('Frames', tf.event_count) +
+    stat('Matcher', (tf.config || {}).matcher) +
+    stat('Tile zoom', (tf.config || {}).tile_zoom === null ? 'config' : (tf.config || {}).tile_zoom) +
+    stat('Mean error', metrics.mean_error_m === null ? '-' : metrics.mean_error_m + ' m') +
+    stat('CEP90', metrics.cep90_m === null ? '-' : metrics.cep90_m + ' m') +
+    stat('Valid frames', metrics.valid_frames) +
+    stat('FPS', metrics.fps);
+
+  document.getElementById('server').innerHTML =
+    stat('PID', server.pid) +
+    stat('Python', server.python) +
+    stat('Threads', (server.threads || []).length) +
+    stat('Platform', server.platform) +
+    stat('Tile DB', db.path) +
+    stat('Tiles', db.total_tiles) +
+    stat('Zooms', db.zoom_levels || []) +
+    stat('Regions', db.regions) +
+    stat('Saved routes', atlas.routes);
+
+  var modules = tf.modules || {};
+  var moduleHtml = Object.keys(modules).sort().map(function(name) {
+    var m = modules[name] || {};
+    return '<div class="module"><b>' + name + '</b><span class="pill ' +
+      (m.status || '') + '">' + fmt(m.status) + '</span><span>' + fmt(m.detail) + '</span></div>';
+  }).join('');
+  document.getElementById('modules').innerHTML = moduleHtml || '<div class="stat">No active modules yet.</div>';
+
+  document.getElementById('event').textContent = JSON.stringify(tf.latest_event || {}, null, 2);
+
+  var logHtml = (data.logs || []).map(function(row) {
+    return '<div class="log"><span>' + row.time + '</span><span class="' + row.level + '">' +
+      row.level + '</span><span>' + row.logger + '</span><span class="log-message">' +
+      row.message + '</span></div>';
+  }).join('');
+  var logs = document.getElementById('logs');
+  logs.innerHTML = logHtml || '<div class="content stat">No logs yet.</div>';
+  logs.scrollTop = logs.scrollHeight;
+}
+
+function poll() {
+  fetch('/api/backend/status')
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+      update(data);
+      document.getElementById('refresh-state').textContent = new Date().toLocaleTimeString();
+    })
+    .catch(function(err) {
+      document.getElementById('refresh-state').textContent = 'error: ' + err;
+    });
+}
+
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>"""
+
+
+def make_html(db_path: str) -> str:
+    by_zoom = get_tile_bounds(db_path)
+
+    if not by_zoom:
+        center_lat, center_lon, total = 20, 0, 0
+        regions = []
+        min_tile_zoom, max_tile_zoom = 1, 19
+    else:
+        all_lats, all_lons = [], []
+        for info in by_zoom.values():
+            all_lats.extend([info["lat_min"], info["lat_max"]])
+            all_lons.extend([info["lon_min"], info["lon_max"]])
+        center_lat = sum(all_lats) / len(all_lats)
+        center_lon = sum(all_lons) / len(all_lons)
+        total = sum(len(info["tiles"]) for info in by_zoom.values())
+        regions = cluster_regions(by_zoom)
+        min_tile_zoom = min(by_zoom.keys())
+        max_tile_zoom = max(by_zoom.keys())
+
+    # "Config default" (empty value) makes the runtime use the selected
+    # config's own zoom + FAISS index instead of overriding to a generic
+    # data/faiss_z{zoom}.index. Explicit zooms are still offered.
+    flight_zoom_options = '<option value="" selected>Config default</option>\n' + "\n".join(
+        f'<option value="{z}">z{z} ({len(by_zoom[z]["tiles"]):,} tiles)</option>'
+        for z in sorted(by_zoom.keys())
+    )
+
+    # Dataset/config selector — GUI no longer hard-codes "atlas_local".
+    available_configs = list_config_profiles()
+    default_config = next(
+        (c for c in ("eskisehir_z15", "eskisehir_z14", "atlas_local") if c in available_configs),
+        available_configs[0] if available_configs else "atlas_local",
+    )
+    config_options = "\n".join(
+        f'<option value="{name}"{" selected" if name == default_config else ""}>{name}</option>'
+        for name in available_configs
+    ) or '<option value="atlas_local" selected>atlas_local</option>'
+
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<title>VNS Tile Viewer — {total:,} tiles</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
+<style>
+  body {{ margin: 0; padding: 0; font-family: monospace; }}
+  #map {{ position: absolute; top: 0; left: 0; right: 0; bottom: 0; }}
+
+  .panel {{
+    position: absolute; z-index: 1000;
+    background: rgba(0,0,0,0.88); color: #ddd; padding: 12px 16px;
+    border-radius: 8px; font-size: 12px; border: 1px solid #555;
+  }}
+
+  #info {{ top: 10px; right: 10px; max-width: 280px; }}
+  #info h3 {{ margin: 0 0 8px 0; color: #0f0; font-size: 15px; }}
+  #info .stat {{ color: #aaa; margin: 2px 0; }}
+  #info .stat b {{ color: #fff; }}
+  #info a {{ color: #00e5ff; text-decoration: none; }}
+
+  #regions {{ bottom: 10px; left: 10px; max-height: 200px; overflow-y: auto; }}
+  #regions button {{
+    display: block; width: 100%; text-align: left; margin: 2px 0;
+    background: #222; color: #0f0; border: 1px solid #444;
+    padding: 4px 8px; cursor: pointer; font-family: monospace; font-size: 11px;
+    border-radius: 3px;
+  }}
+  #regions button:hover {{ background: #333; border-color: #0f0; }}
+
+  #download-panel {{
+    top: 10px; left: 50%; transform: translateX(-50%);
+    display: none; text-align: center; min-width: 400px;
+    border-color: #f80;
+  }}
+  #download-panel h3 {{ margin: 0 0 10px 0; color: #f80; }}
+  #download-panel .row {{ margin: 4px 0; text-align: left; }}
+  #download-panel label {{ color: #aaa; display: inline-block; width: 100px; }}
+  #download-panel select, #download-panel input {{
+    background: #222; color: #fff; border: 1px solid #555;
+    padding: 3px 6px; font-family: monospace; border-radius: 3px;
+  }}
+  #download-panel .btn {{
+    margin: 8px 4px 0; padding: 6px 20px; border: none; border-radius: 4px;
+    cursor: pointer; font-family: monospace; font-size: 13px; font-weight: bold;
+  }}
+  .btn-download {{ background: #0a0; color: #000; }}
+  .btn-download:hover {{ background: #0c0; }}
+  .btn-cancel {{ background: #555; color: #fff; }}
+  .btn-cancel:hover {{ background: #777; }}
+  .btn-download:disabled {{ background: #333; color: #666; cursor: not-allowed; }}
+
+  #download-status {{
+    position: absolute; bottom: 10px; right: 10px; z-index: 1000;
+    display: none;
+  }}
+  #download-status .item {{
+    background: rgba(0,0,0,0.88); color: #0f0; padding: 8px 14px;
+    border-radius: 6px; margin-top: 4px; border: 1px solid #0a0;
+    font-family: monospace; font-size: 12px;
+  }}
+  #download-status .item.error {{ border-color: #f00; color: #f44; }}
+  #download-status .item.done {{ border-color: #0f0; }}
+  #download-progress {{
+    position: absolute; bottom: 10px; right: 10px; z-index: 1100;
+    display: none; background: rgba(0,0,0,0.92); color: #0f0;
+    padding: 12px 16px; border-radius: 8px; border: 1px solid #0a0;
+    font-family: monospace; font-size: 12px; min-width: 250px;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.5);
+  }}
+  #download-progress .dp-title {{ margin-bottom: 8px; font-size: 13px; }}
+  #download-progress .dp-bar {{
+    background: #0a2a0a; height: 16px; border-radius: 8px;
+    overflow: hidden; border: 1px solid #0a0;
+  }}
+  #download-progress .dp-fill {{
+    background: linear-gradient(90deg, #0a0, #0f8);
+    height: 100%; width: 0%; transition: width 0.3s ease;
+  }}
+  #download-progress .dp-stats {{ margin-top: 6px; color: #9f9; }}
+  #download-progress.error {{ border-color: #f33; color: #f66; }}
+  #download-progress .btn {{ margin-top: 10px; }}
+  .leaflet-draw.leaflet-control {{ margin-top: 46px; }}
+  .panel-title {{
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 8px;
+    cursor: move; user-select: none; touch-action: none;
+  }}
+  .panel-title:active {{ cursor: grabbing; }}
+  .panel-title h3, .panel-title b {{ margin: 0; }}
+  .panel.dragging {{
+    opacity: 0.92;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.6);
+  }}
+  .panel-collapse {{
+    background: #333; color: #fff; border: 1px solid #666; border-radius: 3px;
+    cursor: pointer; font-family: monospace; font-size: 12px; line-height: 1;
+    width: 22px; height: 22px; padding: 0;
+  }}
+  .panel.collapsed {{
+    width: auto !important; min-width: 0 !important; max-height: none !important;
+    overflow: visible !important; padding: 8px 10px;
+  }}
+  .panel.collapsed .panel-body {{ display: none; }}
+  #flight-panel {{
+    top: 165px; right: 10px; width: 310px; max-height: 500px; overflow-y: auto;
+    border-color: #00bcd4;
+  }}
+  #flight-panel h3 {{ margin: 0 0 8px 0; color: #00e5ff; font-size: 15px; }}
+  #flight-panel .row {{ margin: 5px 0; display: flex; align-items: center; gap: 6px; }}
+  #flight-panel label {{ color: #aaa; width: 92px; flex: 0 0 92px; }}
+  #flight-panel select, #flight-panel input {{
+    min-width: 0; flex: 1;
+    background: #222; color: #fff; border: 1px solid #555;
+    padding: 3px 6px; font-family: monospace; border-radius: 3px;
+  }}
+  #flight-panel input[type="checkbox"] {{
+    flex: 0 0 auto; width: 16px; height: 16px; padding: 0;
+  }}
+  #flight-panel .btn {{
+    margin: 8px 3px 0 0; padding: 6px 10px; border: none; border-radius: 4px;
+    cursor: pointer; font-family: monospace; font-size: 12px; font-weight: bold;
+  }}
+  #flight-panel .primary {{ background: #00bcd4; color: #001417; }}
+  #flight-panel .danger {{ background: #b53a3a; color: #fff; }}
+  #flight-panel .quiet {{ background: #444; color: #fff; }}
+  #flight-panel .btn:disabled {{ opacity: 0.45; cursor: not-allowed; }}
+  #flight-panel .metric {{ color: #aaa; margin: 3px 0; }}
+  #flight-panel .metric b {{ color: #fff; }}
+  #flight-panel .mini-btn {{
+    background: #333; color: #fff; border: 1px solid #555; border-radius: 3px;
+    cursor: pointer; font-family: monospace; font-size: 11px; padding: 4px 7px;
+    margin: 2px 2px 2px 0;
+  }}
+  #flight-panel .mini-btn:hover {{ border-color: #00e5ff; }}
+  #route-save-status {{ color: #aaa; min-height: 14px; margin-top: 3px; }}
+  #flight-status {{ color: #00e5ff; }}
+  #lowrate-panel {{
+    top: 10px; right: 335px; width: 360px; max-height: 390px; overflow-y: auto;
+    border-color: #ffc107;
+  }}
+  #lowrate-panel h3 {{ margin: 0 0 8px 0; color: #ffd54f; font-size: 15px; }}
+  #lowrate-panel .row {{ margin: 5px 0; display: flex; align-items: center; gap: 6px; }}
+  #lowrate-panel label {{ color: #aaa; width: 78px; flex: 0 0 78px; }}
+  #lowrate-panel select, #lowrate-panel input {{
+    min-width: 0; flex: 1;
+    background: #222; color: #fff; border: 1px solid #555;
+    padding: 3px 6px; font-family: monospace; border-radius: 3px;
+  }}
+  #lowrate-panel .btn {{
+    margin: 8px 3px 0 0; padding: 6px 10px; border: none; border-radius: 4px;
+    cursor: pointer; font-family: monospace; font-size: 12px; font-weight: bold;
+    background: #ffc107; color: #1b1400;
+  }}
+  #lowrate-panel .btn:disabled {{ opacity: 0.5; cursor: not-allowed; }}
+  #lowrate-status {{ color: #aaa; min-height: 16px; margin-top: 5px; }}
+  #lowrate-results table, #faiss-results table, #lightglue-verify table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
+  #lowrate-results th, #lowrate-results td,
+  #faiss-results th, #faiss-results td,
+  #lightglue-verify th, #lightglue-verify td {{
+    text-align: right; border-bottom: 1px solid #333; padding: 3px 2px;
+  }}
+  #lowrate-results th:first-child, #lowrate-results td:first-child,
+  #faiss-results th:first-child, #faiss-results td:first-child,
+  #lightglue-verify th:first-child, #lightglue-verify td:first-child {{ text-align: left; }}
+  #lowrate-results .ok {{ color: #8bc34a; }}
+  #faiss-panel {{ border-color: #ffd54f; }}
+  #faiss-panel h3 {{ color: #ffd54f; }}
+  #camera-panel {{
+    left: 60px; top: 10px; width: 260px;
+    border-color: #00bcd4;
+  }}
+  #camera-panel h3 {{ margin: 0 0 8px 0; color: #00e5ff; font-size: 15px; }}
+  #camera-frame {{
+    display: block; width: 224px; height: 224px; object-fit: contain;
+    background: #111; border: 1px solid #444; margin: 0 auto;
+  }}
+  #camera-wrap {{
+    position: relative; width: 224px; height: 224px; margin: 0 auto;
+    transform: rotate(-90deg);
+    transform-origin: center center;
+  }}
+  #lightglue-canvas {{
+    position: absolute; top: 0; left: 0; width: 224px; height: 224px;
+    pointer-events: none;
+  }}
+  #camera-empty {{ color: #777; text-align: center; padding: 72px 0; border: 1px solid #333; }}
+  #lightglue-panel {{
+    left: 60px; top: 320px; width: 360px; border-color: #8bc34a;
+  }}
+  #lightglue-panel h3 {{ margin: 0 0 8px 0; color: #8bc34a; font-size: 15px; }}
+  #lightglue-panel .metric {{ color: #aaa; margin: 3px 0; }}
+  #lightglue-panel .metric b {{ color: #fff; }}
+  #match-viz {{
+    display: block; width: 100%; margin-top: 8px;
+    border: 1px solid #444; border-radius: 4px; background: #111;
+  }}
+  .candidate-dot {{
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #ffd54f; border: 1px solid #111;
+  }}
+  .spinner {{ display: inline-block; animation: spin 1s linear infinite; }}
+  @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="info" class="panel">
+  <h3>VNS Tile Viewer</h3>
+  <div class="stat">Total tiles: <b id="total-count">{total:,}</b></div>
+  <div class="stat">Zoom levels: <b>{', '.join(str(z) for z in sorted(by_zoom.keys())) if by_zoom else 'none'}</b></div>
+  <div class="stat">Regions: <b id="region-count">{len(regions)}</b></div>
+  <div class="stat" style="margin-top:8px; color:#f80;">
+    Draw a rectangle on the map to<br>download new tiles for that area.
+  </div>
+  <div class="stat" style="margin-top:8px;"><a href="/backend" target="_blank">Backend Monitor</a></div>
+</div>
+
+<div id="download-panel" class="panel">
+  <h3>Download Tiles</h3>
+  <div class="row"><label>Bounds:</label> <span id="dl-bounds"></span></div>
+  <div class="row"><label>Distance:</label> <span id="dl-distance"></span></div>
+  <div class="row">
+    <label>Zoom:</label>
+    <select id="dl-zoom">
+      <option value="8">8 (~480 m/px, overview)</option>
+      <option value="9">9 (~240 m/px)</option>
+      <option value="10">10 (~120 m/px)</option>
+      <option value="11">11 (~60 m/px)</option>
+      <option value="12">12 (~30 m/px)</option>
+      <option value="13">13 (~15 m/px)</option>
+      <option value="14" selected>14 (~7.5 m/px)</option>
+      <option value="15">15 (~3.7 m/px)</option>
+      <option value="16">16 (~1.9 m/px)</option>
+      <option value="17">17 (~0.9 m/px)</option>
+    </select>
+  </div>
+  <div class="row"><label>Est. tiles:</label> <b id="dl-tile-count">-</b></div>
+  <div class="row"><label>Est. size:</label> <span id="dl-size">-</span></div>
+  <div class="row"><label>Est. time:</label> <span id="dl-time">-</span></div>
+  <div>
+    <button class="btn btn-download" id="dl-go" onclick="startDownload()">Download</button>
+    <button class="btn btn-cancel" onclick="cancelSelection()">Cancel</button>
+  </div>
+</div>
+
+<div id="download-status"></div>
+
+<div id="download-progress">
+  <div class="dp-title"><span class="spinner" id="dp-spinner">&#9881;</span> <span id="dp-label">Downloading…</span></div>
+  <div class="dp-bar"><div class="dp-fill" id="dp-fill"></div></div>
+  <div class="dp-stats" id="dp-stats">0 / 0</div>
+  <button class="btn" id="dp-close" onclick="closeProgress()" style="display:none;">Close</button>
+</div>
+
+<div id="flight-panel" class="panel">
+  <h3>VBN Test Flight</h3>
+  <div class="metric">Route: <b id="route-count">0 points</b></div>
+  <div class="row">
+    <label>Saved Route</label>
+    <select id="route-select"></select>
+  </div>
+  <div>
+    <button class="mini-btn" onclick="loadSelectedRoute()">Load</button>
+    <button class="mini-btn" onclick="saveCurrentRoute()">Save</button>
+    <button class="mini-btn" onclick="deleteSelectedRoute()">Delete</button>
+  </div>
+  <div id="route-save-status"></div>
+  <div class="row">
+    <label>Dataset</label>
+    <select id="flight-config">
+      {config_options}
+    </select>
+  </div>
+  <div class="row">
+    <label>Matcher</label>
+    <select id="flight-matcher">
+      <option value="template">template</option>
+      <option value="faiss">faiss</option>
+      <option value="patch">patch</option>
+      <option value="lightglue" selected>lightglue</option>
+    </select>
+  </div>
+  <div class="row">
+    <label>Tile Zoom</label>
+    <select id="flight-tile-zoom">
+      {flight_zoom_options}
+    </select>
+  </div>
+  <div class="row"><label>Duration</label><input id="flight-duration" type="number" value="45" min="1" step="1"></div>
+  <div class="row"><label>Camera FPS</label><input id="flight-record-hz" type="number" value="1" min="0.2" step="0.2"></div>
+  <div class="row"><label>Altitude ft</label><input id="flight-alt-ft" type="number" value="2000" min="50" step="25"></div>
+  <div class="row"><label>FOV deg</label><input id="flight-fov" type="number" value="60" min="10" max="120" step="5"></div>
+  <div class="row"><label>Search m</label><input id="flight-search-radius" type="number" value="800" min="0" step="50"></div>
+  <div class="row"><label>Max Search m</label><input id="flight-max-search-radius" type="number" value="3000" min="0" step="50"></div>
+  <div class="row"><label>Top-K</label><input id="flight-top-k" type="number" value="10" min="1" step="1"></div>
+  <div class="row"><label>Speed</label><input id="flight-speed" type="number" value="1" min="0" step="0.25"></div>
+  <div class="row"><label>Until Done</label><input id="flight-until-done" type="checkbox" checked></div>
+  <div class="row"><label>LightGlue Viz</label><input id="flight-lightglue-viz" type="checkbox" checked></div>
+  <div class="row"><label>LightGlue Verify</label><input id="flight-verify" type="checkbox"></div>
+  <button class="btn primary" onclick="startTestFlight()">Start</button>
+  <button class="btn quiet" id="flight-pause-btn" onclick="togglePauseTestFlight()" disabled>Pause</button>
+  <button class="btn danger" onclick="stopTestFlight()">Stop</button>
+  <button class="btn quiet" onclick="clearRoute()">Clear</button>
+  <div style="margin-top:9px;">
+    <div class="metric">Status: <b id="flight-status">idle</b></div>
+    <div class="metric">Frame: <b id="flight-frame">-</b></div>
+    <div class="metric">Tile zoom: <b id="flight-zoom">-</b></div>
+    <div class="metric">Error: <b id="flight-error">-</b></div>
+    <div class="metric">Mean: <b id="flight-mean">-</b></div>
+    <div class="metric">CEP90: <b id="flight-cep90">-</b></div>
+  </div>
+</div>
+
+<div id="error-graph-panel" class="panel collapsed">
+  <h3>Error Graph</h3>
+  <canvas id="error-graph-canvas" width="280" height="140" style="width:100%;background:#10141c;border-radius:4px;"></canvas>
+  <div style="margin-top:6px;">
+    <div class="metric">Cur: <b id="eg-cur">-</b></div>
+    <div class="metric">Max: <b id="eg-max">-</b></div>
+    <div class="metric">Mean: <b id="eg-mean">-</b></div>
+  </div>
+</div>
+
+<div id="stats-panel" class="panel collapsed">
+  <h3>Flight Stats</h3>
+  <div class="metric">CEP50: <b id="st-cep50">-</b></div>
+  <div class="metric">CEP90: <b id="st-cep90">-</b></div>
+  <div class="metric">Mean: <b id="st-mean">-</b></div>
+  <div class="metric">Max: <b id="st-max">-</b></div>
+  <div class="metric">Accepted: <b id="st-acc">0</b></div>
+  <div class="metric">Held: <b id="st-held">0</b></div>
+  <div class="metric">False-lock (&gt;200m): <b id="st-fl">0</b></div>
+  <canvas id="stats-scatter" width="280" height="120" style="width:100%;background:#10141c;border-radius:4px;margin-top:6px;"></canvas>
+  <div style="color:#7a8699;">score &#8596; error (green ok / red false-lock; needs LightGlue viz)</div>
+</div>
+
+<div id="faiss-panel" class="panel collapsed">
+  <h3>FAISS Retrieval</h3>
+  <div id="faiss-results"><div style="color:#7a8699;">no flight data</div></div>
+</div>
+
+<div id="lowrate-panel" class="panel collapsed">
+  <h3>Low-Rate Query</h3>
+  <div class="row">
+    <label>Dataset</label>
+    <select id="lowrate-config">
+      {config_options}
+    </select>
+  </div>
+  <div class="row"><label>Image</label><input id="lowrate-image" value="data/tiles/15/19551/12558.png"></div>
+  <div class="row"><label>Top-K</label><input id="lowrate-topk" type="number" value="5" min="1" max="25" step="1"></div>
+  <div class="row">
+    <label>Device</label>
+    <select id="lowrate-device">
+      <option value="">config</option>
+      <option value="auto">auto</option>
+      <option value="cuda">cuda</option>
+      <option value="cpu">cpu</option>
+    </select>
+  </div>
+  <button class="btn" id="lowrate-run" onclick="runLowRateQuery()">Query</button>
+  <div id="lowrate-status">idle</div>
+  <div id="lowrate-results"></div>
+</div>
+
+<div id="camera-panel" class="panel">
+  <h3>Camera Frame</h3>
+  <div id="camera-wrap" style="display:none;">
+    <img id="camera-frame" alt="">
+    <canvas id="lightglue-canvas" width="224" height="224"></canvas>
+  </div>
+  <div id="camera-empty">waiting</div>
+</div>
+
+<div id="lightglue-panel" class="panel collapsed">
+  <h3>LightGlue Matches</h3>
+  <div class="metric">Status: <b id="lightglue-status">off</b></div>
+  <div class="metric">Matches: <b id="lightglue-matches">-</b></div>
+  <div class="metric">Inliers: <b id="lightglue-inliers">-</b></div>
+  <div class="metric">Query KP: <b id="lightglue-query-kp">-</b></div>
+  <div class="metric">Mosaic KP: <b id="lightglue-mosaic-kp">-</b></div>
+  <div class="metric">Score: <b id="lightglue-score">-</b></div>
+  <button class="mini-btn" onclick="window.open('/match-detail', '_blank')">Detailed View</button>
+  <div id="lightglue-verify"></div>
+  <div id="match-wrap" style="display:none;">
+    <img id="match-viz" alt="">
+  </div>
+</div>
+
+<div id="regions" class="panel">
+  <b>Regions:</b>
+</div>
+
+<script>
+var map = L.map('map').setView([{center_lat}, {center_lon}], 3);
+
+// Base layers: switch freely between online map and online satellite.
+var osm = L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
+  maxZoom: 19, attribution: '&copy; OSM'
+}});
+var esriSat = L.tileLayer(
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}',
+  {{ maxZoom: 19, attribution: 'Tiles &copy; Esri World Imagery' }}
+);
+
+// Overlay: the tiles actually downloaded into the local DB.
+var customTiles = L.tileLayer('/tiles/{{z}}/{{x}}/{{y}}.png', {{
+  maxZoom: 19, minZoom: {min_tile_zoom}, maxNativeZoom: {max_tile_zoom},
+  tms: false, opacity: 1.0,
+  attribution: 'VNS Tiles'
+}});
+
+// Default view: online satellite base with your downloaded tiles on top.
+esriSat.addTo(map);
+customTiles.addTo(map);
+customTiles.bringToFront();
+
+L.control.layers(
+  {{ "Satellite (Esri)": esriSat, "Map (OSM)": osm }},
+  {{ "Downloaded tiles": customTiles }},
+  {{ collapsed: true, position: 'topright' }}
+).addTo(map);
+// Keep the local downloaded tiles drawn above whichever base is active.
+map.on('baselayerchange', function() {{
+  if (map.hasLayer(customTiles)) customTiles.bringToFront();
+}});
+
+// Draw control
+var drawnItems = new L.FeatureGroup();
+var routeItems = new L.FeatureGroup();
+map.addLayer(drawnItems);
+map.addLayer(routeItems);
+
+var drawControl = new L.Control.Draw({{
+  draw: {{
+    rectangle: {{
+      shapeOptions: {{ color: '#f80', weight: 2, fillOpacity: 0.1 }}
+    }},
+    polyline: {{
+      shapeOptions: {{ color: '#00e5ff', weight: 3, opacity: 0.9 }}
+    }},
+    polygon: false, circle: false, marker: false, circlemarker: false
+  }},
+  edit: {{ featureGroup: routeItems }}
+}});
+map.addControl(drawControl);
+
+var selectedBounds = null;
+var routeLayer = null;
+var routePoints = [];
+var savedRoutes = {json.dumps(routes_response(regions)["routes"])};
+var trueMarker = null;
+var estimatedMarker = null;
+var footprintLayer = null;
+var estimatedFootprintLayer = null;
+var compareAreaLayer = null;
+var errorLine = null;
+var candidateLayer = L.layerGroup().addTo(map);
+var pollTimer = null;
+var flightErrorSeries = [];
+var flightLastPlotFrame = -1;
+
+map.on(L.Draw.Event.CREATED, function(e) {{
+  if (e.layerType === 'rectangle') {{
+    drawnItems.clearLayers();
+    drawnItems.addLayer(e.layer);
+    selectedBounds = e.layer.getBounds();
+    showDownloadPanel(selectedBounds);
+    return;
+  }}
+  if (e.layerType === 'polyline') {{
+    setRoute(e.layer);
+  }}
+}});
+
+map.on(L.Draw.Event.EDITED, function(e) {{
+  e.layers.eachLayer(function(layer) {{
+    if (layer === routeLayer) updateRoutePoints();
+  }});
+}});
+
+function showDownloadPanel(bounds) {{
+  var panel = document.getElementById('download-panel');
+  var sw = bounds.getSouthWest();
+  var ne = bounds.getNorthEast();
+
+  document.getElementById('dl-bounds').textContent =
+    sw.lat.toFixed(3) + ', ' + sw.lng.toFixed(3) + '  to  ' +
+    ne.lat.toFixed(3) + ', ' + ne.lng.toFixed(3);
+
+  var distLat = (ne.lat - sw.lat) * 111;
+  var distLon = (ne.lng - sw.lng) * 111 * Math.cos((sw.lat + ne.lat) / 2 * Math.PI / 180);
+  var maxDist = Math.max(distLat, distLon);
+  document.getElementById('dl-distance').textContent = maxDist.toFixed(0) + ' km';
+
+  updateTileEstimate();
+  panel.style.display = 'block';
+}}
+
+document.getElementById('dl-zoom').addEventListener('change', updateTileEstimate);
+
+function updateTileEstimate() {{
+  if (!selectedBounds) return;
+  var zoom = parseInt(document.getElementById('dl-zoom').value);
+  var sw = selectedBounds.getSouthWest();
+  var ne = selectedBounds.getNorthEast();
+
+  // Estimate tile count
+  var n = Math.pow(2, zoom);
+  var x1 = Math.floor((sw.lng + 180) / 360 * n);
+  var x2 = Math.floor((ne.lng + 180) / 360 * n);
+  var y1 = Math.floor((1 - Math.log(Math.tan(ne.lat * Math.PI/180) + 1/Math.cos(ne.lat * Math.PI/180)) / Math.PI) / 2 * n);
+  var y2 = Math.floor((1 - Math.log(Math.tan(sw.lat * Math.PI/180) + 1/Math.cos(sw.lat * Math.PI/180)) / Math.PI) / 2 * n);
+  var count = (Math.abs(x2 - x1) + 1) * (Math.abs(y2 - y1) + 1);
+
+  document.getElementById('dl-tile-count').textContent = count.toLocaleString();
+  // ~30KB per tile average
+  var sizeBytes = count * 30 * 1024;
+  var sizeStr = sizeBytes < 1024*1024 ? (sizeBytes/1024).toFixed(0) + ' KB' :
+                sizeBytes < 1024*1024*1024 ? (sizeBytes/1024/1024).toFixed(1) + ' MB' :
+                (sizeBytes/1024/1024/1024).toFixed(2) + ' GB';
+  document.getElementById('dl-size').textContent = '~' + sizeStr;
+  var timeSec = count * 0.1;
+  var timeStr = timeSec < 60 ? timeSec.toFixed(0) + 's' :
+                timeSec < 3600 ? (timeSec/60).toFixed(1) + ' min' :
+                (timeSec/3600).toFixed(1) + ' hr';
+  document.getElementById('dl-time').textContent = '~' + timeStr;
+
+  var btn = document.getElementById('dl-go');
+  if (count > 50000) {{
+    btn.disabled = true;
+    btn.textContent = 'Too many tiles (max 50K)';
+  }} else {{
+    btn.disabled = false;
+    btn.textContent = 'Download ' + count.toLocaleString() + ' tiles';
+  }}
+}}
+
+function cancelSelection() {{
+  document.getElementById('download-panel').style.display = 'none';
+  drawnItems.clearLayers();
+  selectedBounds = null;
+}}
+
+var dlPollTimer = null;
+
+function closeProgress() {{
+  var box = document.getElementById('download-progress');
+  box.style.display = 'none';
+  box.className = '';
+}}
+
+function pollDownloadProgress() {{
+  fetch('/api/download/progress')
+    .then(function(r) {{ return r.json(); }})
+    .then(function(s) {{
+      var box = document.getElementById('download-progress');
+      var fill = document.getElementById('dp-fill');
+      var stats = document.getElementById('dp-stats');
+      var label = document.getElementById('dp-label');
+      var pct = s.total > 0 ? Math.floor(100 * s.done / s.total) : 0;
+      fill.style.width = pct + '%';
+      stats.textContent = s.done.toLocaleString() + ' / ' + s.total.toLocaleString() +
+        ' tiles (' + pct + '%)';
+      if (s.finished) {{
+        if (dlPollTimer) {{ clearInterval(dlPollTimer); dlPollTimer = null; }}
+        document.getElementById('dp-spinner').style.display = 'none';
+        document.getElementById('dp-close').style.display = 'inline-block';
+        if (s.error) {{
+          box.className = 'error';
+          label.textContent = 'Error: ' + s.error;
+        }} else {{
+          fill.style.width = '100%';
+          label.textContent = 'Download complete';
+          stats.textContent = s.downloaded.toLocaleString() + ' new tiles  •  ' +
+            s.total_in_db.toLocaleString() + ' total in DB  •  ' + s.elapsed.toFixed(1) + 's';
+          customTiles.setUrl('/tiles/{{z}}/{{x}}/{{y}}.png?' + Date.now());
+          document.getElementById('total-count').textContent = s.total_in_db.toLocaleString();
+          loadRoutesFromServer(false);
+          refreshTileZoomOptions(true);
+        }}
+      }}
+    }})
+    .catch(function(err) {{
+      var stats = document.getElementById('dp-stats');
+      if (stats) stats.textContent = 'Polling error: ' + err;
+    }});
+}}
+
+function startDownload() {{
+  if (!selectedBounds) return;
+  var sw = selectedBounds.getSouthWest();
+  var ne = selectedBounds.getNorthEast();
+  var zoom = parseInt(document.getElementById('dl-zoom').value);
+
+  var params = new URLSearchParams({{
+    lat_min: sw.lat, lat_max: ne.lat,
+    lon_min: sw.lng, lon_max: ne.lng,
+    zoom: zoom
+  }});
+
+  document.getElementById('download-panel').style.display = 'none';
+
+  var box = document.getElementById('download-progress');
+  box.className = '';
+  box.style.display = 'block';
+  document.getElementById('dp-spinner').style.display = 'inline-block';
+  document.getElementById('dp-close').style.display = 'none';
+  document.getElementById('dp-label').textContent = 'Downloading z' + zoom + ' …';
+  document.getElementById('dp-fill').style.width = '0%';
+  document.getElementById('dp-stats').textContent = 'Starting…';
+
+  fetch('/api/download?' + params.toString())
+    .then(function(r) {{
+      return r.json().then(function(d) {{ return {{ok: r.ok, data: d}}; }});
+    }})
+    .then(function(res) {{
+      if (!res.ok || res.data.error) {{
+        box.className = 'error';
+        document.getElementById('dp-spinner').style.display = 'none';
+        document.getElementById('dp-close').style.display = 'inline-block';
+        document.getElementById('dp-label').textContent =
+          'Error: ' + (res.data.error || 'start failed');
+        return;
+      }}
+      if (dlPollTimer) clearInterval(dlPollTimer);
+      dlPollTimer = setInterval(pollDownloadProgress, 600);
+      pollDownloadProgress();
+    }})
+    .catch(function(err) {{
+      box.className = 'error';
+      document.getElementById('dp-spinner').style.display = 'none';
+      document.getElementById('dp-close').style.display = 'inline-block';
+      document.getElementById('dp-label').textContent = 'Network error: ' + err;
+    }});
+
+  drawnItems.clearLayers();
+  selectedBounds = null;
+}}
+
+function setRoute(layer) {{
+  routeItems.clearLayers();
+  routeLayer = layer;
+  routeItems.addLayer(routeLayer);
+  updateRoutePoints();
+}}
+
+function setRouteFromPoints(points, fit) {{
+  if (!points || points.length < 2) return;
+  var latLngs = points.map(function(p) {{ return [p.lat, p.lon]; }});
+  var layer = L.polyline(latLngs, {{
+    color: '#00e5ff', weight: 3, opacity: 0.95
+  }});
+  setRoute(layer);
+  if (fit) map.fitBounds(layer.getBounds(), {{padding: [60, 60]}});
+}}
+
+function updateRoutePoints() {{
+  if (!routeLayer) {{
+    routePoints = [];
+  }} else {{
+    routePoints = routeLayer.getLatLngs().map(function(p) {{
+      return {{ lat: p.lat, lon: p.lng }};
+    }});
+  }}
+  document.getElementById('route-count').textContent = routePoints.length + ' points';
+}}
+
+function refreshRouteSelect() {{
+  var select = document.getElementById('route-select');
+  var previous = select.value;
+  select.innerHTML = '';
+  savedRoutes.forEach(function(route) {{
+    var option = document.createElement('option');
+    option.value = route.name;
+    option.textContent = route.name + (route.readonly ? ' (auto)' : '');
+    select.appendChild(option);
+  }});
+  if (previous) select.value = previous;
+}}
+
+function routeByName(name) {{
+  return savedRoutes.find(function(route) {{ return route.name === name; }});
+}}
+
+function loadSelectedRoute() {{
+  var route = routeByName(document.getElementById('route-select').value);
+  if (!route) return;
+  setRouteFromPoints(route.points, true);
+  document.getElementById('route-save-status').textContent = 'Loaded ' + route.name;
+}}
+
+function loadDefaultRoute() {{
+  var route = routeByName('Default Line') || savedRoutes[0];
+  if (route) {{
+    document.getElementById('route-select').value = route.name;
+    setRouteFromPoints(route.points, true);
+  }}
+}}
+
+function loadRoutesFromServer(loadDefault) {{
+  fetch('/api/routes')
+    .then(function(r) {{ return r.json(); }})
+    .then(function(data) {{
+      savedRoutes = data.routes || [];
+      refreshRouteSelect();
+      if (loadDefault && routePoints.length < 2) loadDefaultRoute();
+    }});
+}}
+
+function refreshTileZoomOptions(keepCurrent) {{
+  var select = document.getElementById('flight-tile-zoom');
+  if (!select) return;
+  var previous = keepCurrent ? select.value : '';
+  fetch('/api/tile-zooms')
+    .then(function(r) {{ return r.json(); }})
+    .then(function(data) {{
+      var zooms = data.zooms || [];
+      select.innerHTML = '';
+      if (!zooms.length) {{
+        var empty = document.createElement('option');
+        empty.value = '';
+        empty.textContent = 'No downloaded tiles';
+        select.appendChild(empty);
+        return;
+      }}
+      zooms.forEach(function(item) {{
+        var option = document.createElement('option');
+        option.value = String(item.zoom);
+        option.textContent = 'z' + item.zoom + ' (' + item.count.toLocaleString() + ' tiles)';
+        select.appendChild(option);
+      }});
+      var values = zooms.map(function(item) {{ return String(item.zoom); }});
+      if (previous && values.indexOf(previous) >= 0) {{
+        select.value = previous;
+      }} else {{
+        select.value = String(zooms[zooms.length - 1].zoom);
+      }}
+    }});
+}}
+
+function saveCurrentRoute() {{
+  updateRoutePoints();
+  if (routePoints.length < 2) {{
+    alert('Draw or load a route before saving.');
+    return;
+  }}
+  var name = prompt('Route name:', document.getElementById('route-select').value || 'Route A');
+  if (!name) return;
+  fetch('/api/routes/save', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify({{ name: name, route: routePoints }})
+  }})
+    .then(function(r) {{ return r.json().then(function(data) {{ return {{ ok: r.ok, data: data }}; }}); }})
+    .then(function(result) {{
+      if (!result.ok) {{
+        alert(result.data.error || 'Could not save route.');
+        return;
+      }}
+      document.getElementById('route-save-status').textContent = 'Saved ' + result.data.route.name;
+      loadRoutesFromServer(false);
+      setTimeout(function() {{
+        document.getElementById('route-select').value = result.data.route.name;
+      }}, 100);
+    }});
+}}
+
+function deleteSelectedRoute() {{
+  var name = document.getElementById('route-select').value;
+  var route = routeByName(name);
+  if (!route || route.readonly) {{
+    alert('Default route cannot be deleted.');
+    return;
+  }}
+  if (!confirm('Delete route "' + name + '"?')) return;
+  fetch('/api/routes/delete', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify({{ name: name }})
+  }})
+    .then(function(r) {{ return r.json(); }})
+    .then(function() {{
+      document.getElementById('route-save-status').textContent = 'Deleted ' + name;
+      loadRoutesFromServer(true);
+    }});
+}}
+
+function clearRoute() {{
+  routeItems.clearLayers();
+  routeLayer = null;
+  routePoints = [];
+  document.getElementById('route-count').textContent = '0 points';
+  clearFlightOverlay();
+}}
+
+function clearFlightOverlay() {{
+  if (trueMarker) map.removeLayer(trueMarker);
+  if (estimatedMarker) map.removeLayer(estimatedMarker);
+  if (footprintLayer) map.removeLayer(footprintLayer);
+  if (estimatedFootprintLayer) map.removeLayer(estimatedFootprintLayer);
+  if (compareAreaLayer) map.removeLayer(compareAreaLayer);
+  if (errorLine) map.removeLayer(errorLine);
+  trueMarker = null;
+  estimatedMarker = null;
+  footprintLayer = null;
+  estimatedFootprintLayer = null;
+  compareAreaLayer = null;
+  errorLine = null;
+  candidateLayer.clearLayers();
+  document.getElementById('camera-wrap').style.display = 'none';
+  document.getElementById('camera-empty').style.display = 'block';
+  clearLightGlueCanvas();
+  resetErrorGraph();
+  resetFaissPanel();
+  resetFlightStats();
+}}
+
+function startTestFlight() {{
+  updateRoutePoints();
+  if (routePoints.length < 2) {{
+    alert('Draw a route polyline with at least two points.');
+    return;
+  }}
+
+  clearFlightOverlay();
+  var payload = {{
+    config: document.getElementById('flight-config').value,
+    route: routePoints,
+    matcher: document.getElementById('flight-matcher').value,
+    tile_zoom: document.getElementById('flight-tile-zoom').value
+      ? Number(document.getElementById('flight-tile-zoom').value)
+      : null,
+    duration_s: Number(document.getElementById('flight-duration').value),
+    record_hz: Number(document.getElementById('flight-record-hz').value),
+    alt_ft: Number(document.getElementById('flight-alt-ft').value),
+    fov_deg: Number(document.getElementById('flight-fov').value),
+    search_radius_m: Number(document.getElementById('flight-search-radius').value),
+    max_search_radius_m: Number(document.getElementById('flight-max-search-radius').value),
+    top_k: Number(document.getElementById('flight-top-k').value),
+    speed: Number(document.getElementById('flight-speed').value),
+    route_until_complete: document.getElementById('flight-until-done').checked,
+    include_match_debug: document.getElementById('flight-lightglue-viz').checked,
+    lightglue_verify: document.getElementById('flight-verify').checked,
+    show_lightglue_window: false,
+    lightglue_window_every_n: 1,
+    lightglue_window_wait_ms: 50,
+    include_frames: true,
+    no_gate: true,
+    use_gpu: false
+  }};
+
+  fetch('/api/test-flight/start', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify(payload)
+  }})
+    .then(function(r) {{ return r.json().then(function(data) {{ return {{ ok: r.ok, data: data }}; }}); }})
+    .then(function(result) {{
+      if (!result.ok) {{
+        document.getElementById('flight-status').textContent = 'error';
+        alert(result.data.error || 'Could not start test flight.');
+        return;
+      }}
+      document.getElementById('flight-status').textContent = result.data.status;
+      if (pollTimer) clearInterval(pollTimer);
+      pollFlight();
+      pollTimer = setInterval(pollFlight, 500);
+    }})
+    .catch(function(err) {{
+      document.getElementById('flight-status').textContent = 'error';
+      alert('Start failed: ' + err);
+    }});
+}}
+
+function stopTestFlight() {{
+  fetch('/api/test-flight/stop', {{ method: 'POST' }})
+    .then(function() {{ pollFlight(); }});
+}}
+
+function togglePauseTestFlight() {{
+  var btn = document.getElementById('flight-pause-btn');
+  if (!btn || btn.disabled) return;
+  var endpoint = btn.dataset.paused === '1'
+    ? '/api/test-flight/resume'
+    : '/api/test-flight/pause';
+  fetch(endpoint, {{ method: 'POST' }})
+    .then(function(r) {{ return r.json().then(function(d) {{ return {{ ok: r.ok, data: d }}; }}); }})
+    .then(function(res) {{
+      if (!res.ok) alert(res.data.error || 'Pause/resume failed.');
+      pollFlight();
+    }})
+    .catch(function(err) {{ alert('Pause/resume failed: ' + err); }});
+}}
+
+function runLowRateQuery() {{
+  var btn = document.getElementById('lowrate-run');
+  var status = document.getElementById('lowrate-status');
+  var results = document.getElementById('lowrate-results');
+  var payload = {{
+    config: document.getElementById('lowrate-config').value,
+    image: document.getElementById('lowrate-image').value,
+    top_k: Number(document.getElementById('lowrate-topk').value || 5),
+    device: document.getElementById('lowrate-device').value || null,
+    use_gpu: false
+  }};
+  btn.disabled = true;
+  status.textContent = 'running query...';
+  results.innerHTML = '';
+  fetch('/api/low-rate/query', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify(payload)
+  }})
+    .then(function(r) {{ return r.json().then(function(data) {{ return {{ ok: r.ok, data: data }}; }}); }})
+    .then(function(res) {{
+      if (!res.ok) {{
+        status.textContent = 'error';
+        results.textContent = res.data.error || 'Query failed.';
+        return;
+      }}
+      status.textContent = 'done';
+      renderLowRateResults(res.data);
+    }})
+    .catch(function(err) {{
+      status.textContent = 'error';
+      results.textContent = String(err);
+    }})
+    .finally(function() {{ btn.disabled = false; }});
+}}
+
+function renderLowRateResults(data) {{
+  var results = document.getElementById('lowrate-results');
+  var truth = data.true_location
+    ? '<div class="ok">truth ' + Number(data.true_location[0]).toFixed(6) + ', ' + Number(data.true_location[1]).toFixed(6) + '</div>'
+    : '<div>truth unavailable</div>';
+  var html = '<div>dim ' + data.descriptor_dim + ' | top-' + data.top_k + '</div>' + truth;
+  html += '<table><thead><tr><th>rank</th><th>tile</th><th>dist</th><th>err m</th></tr></thead><tbody>';
+  (data.matches || []).forEach(function(m) {{
+    html += '<tr>' +
+      '<td>' + m.rank + '</td>' +
+      '<td>' + m.tile_id + '</td>' +
+      '<td>' + Number(m.distance).toFixed(4) + '</td>' +
+      '<td>' + (m.error_m === undefined ? '-' : Number(m.error_m).toFixed(2)) + '</td>' +
+      '</tr>';
+  }});
+  html += '</tbody></table>';
+  if (data.matches && data.matches.length) {{
+    var best = data.matches[0];
+    html += '<div class="ok">best ' + Number(best.lat_center).toFixed(6) + ', ' + Number(best.lon_center).toFixed(6) + '</div>';
+  }}
+  results.innerHTML = html;
+}}
+
+function isTypingTarget(target) {{
+  if (!target) return false;
+  var tag = (target.tagName || '').toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+}}
+
+document.addEventListener('keydown', function(e) {{
+  if (e.code !== 'Space') return;
+  if (isTypingTarget(e.target)) return;
+  var btn = document.getElementById('flight-pause-btn');
+  if (!btn || btn.disabled) return;
+  e.preventDefault();
+  togglePauseTestFlight();
+}});
+
+function pollFlight() {{
+  fetch('/api/test-flight/state')
+    .then(function(r) {{ return r.json(); }})
+    .then(function(data) {{
+      updateFlightState(data);
+      if (['idle', 'finished', 'failed', 'stopped'].indexOf(data.status) >= 0 && pollTimer) {{
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }}
+    }})
+    .catch(function(err) {{
+      document.getElementById('flight-status').textContent = 'poll error';
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = null;
+    }});
+}}
+
+function updateFlightState(data) {{
+  document.getElementById('flight-status').textContent = data.status || 'idle';
+  if (data.error) document.getElementById('flight-error').textContent = data.error;
+  var cfg = data.config || {{}};
+  document.getElementById('flight-zoom').textContent =
+    cfg.tile_zoom === null || cfg.tile_zoom === undefined ? '-' : 'z' + cfg.tile_zoom;
+
+  var pauseBtn = document.getElementById('flight-pause-btn');
+  if (pauseBtn) {{
+    if (data.status === 'running') {{
+      pauseBtn.disabled = false; pauseBtn.dataset.paused = '0'; pauseBtn.textContent = 'Pause';
+    }} else if (data.status === 'paused') {{
+      pauseBtn.disabled = false; pauseBtn.dataset.paused = '1'; pauseBtn.textContent = 'Resume';
+    }} else {{
+      pauseBtn.disabled = true; pauseBtn.dataset.paused = '0'; pauseBtn.textContent = 'Pause';
+    }}
+  }}
+
+  var metrics = data.metrics || {{}};
+  document.getElementById('flight-mean').textContent = formatMeters(metrics.mean_error_m);
+  document.getElementById('flight-cep90').textContent = formatMeters(metrics.cep90_m);
+  document.getElementById('eg-max').textContent = formatMeters(metrics.max_error_m);
+  document.getElementById('eg-mean').textContent = formatMeters(metrics.mean_error_m);
+  renderStatsMetrics(metrics);
+
+  if (data.latest_event) {{
+    drawFlightEvent(data.latest_event);
+  }}
+}}
+
+var STAT_FL_THRESHOLD_M = 200;
+var statFrame = -1;
+var statFalseLocks = 0;
+var statScatter = [];
+
+function resetFlightStats() {{
+  statFrame = -1; statFalseLocks = 0; statScatter = [];
+  ['st-cep50', 'st-cep90', 'st-mean', 'st-max'].forEach(function(id) {{
+    var el = document.getElementById(id); if (el) el.textContent = '-';
+  }});
+  ['st-acc', 'st-held', 'st-fl'].forEach(function(id) {{
+    var el = document.getElementById(id); if (el) el.textContent = '0';
+  }});
+  drawStatsScatter();
+}}
+
+// Authoritative running accuracy from the backend (summarize_errors) — same
+// numbers the benchmark reports, shown live during a flight.
+function renderStatsMetrics(m) {{
+  if (!m) return;
+  document.getElementById('st-cep50').textContent = formatMeters(m.cep50_m);
+  document.getElementById('st-cep90').textContent = formatMeters(m.cep90_m);
+  document.getElementById('st-mean').textContent = formatMeters(m.mean_error_m);
+  document.getElementById('st-max').textContent = formatMeters(m.max_error_m);
+  if (m.valid_frames !== null && m.valid_frames !== undefined) document.getElementById('st-acc').textContent = m.valid_frames;
+  if (m.held_frames !== null && m.held_frames !== undefined) document.getElementById('st-held').textContent = m.held_frames;
+}}
+
+// Per-frame accumulation the backend metrics don't track: false-lock count and a
+// confidence(score) vs error scatter (calibration: do high-score fixes have low
+// error?). The geometric score needs LightGlue viz enabled.
+function accumulateFlightStats(ev) {{
+  if (ev.frame_index <= statFrame) return;
+  statFrame = ev.frame_index;
+  if (String(ev.status).indexOf('skipped') === 0) return;
+  if (ev.estimated_position && ev.error_m !== null && ev.error_m !== undefined) {{
+    var fl = ev.error_m > STAT_FL_THRESHOLD_M;
+    if (fl) statFalseLocks++;
+    var conf = (ev.matcher_debug && ev.matcher_debug.score !== null && ev.matcher_debug.score !== undefined)
+      ? ev.matcher_debug.score : null;
+    if (conf !== null) statScatter.push({{ conf: conf, err: ev.error_m, fl: fl }});
+  }}
+  document.getElementById('st-fl').textContent = statFalseLocks;
+  drawStatsScatter();
+}}
+
+function drawStatsScatter() {{
+  var c = document.getElementById('stats-scatter');
+  if (!c) return;
+  var ctx = c.getContext('2d'), W = c.width, H = c.height;
+  var padL = 30, padB = 16, padT = 6, padR = 6;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#10141c'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#33405a'; ctx.beginPath();
+  ctx.moveTo(padL, padT); ctx.lineTo(padL, H - padB); ctx.lineTo(W - padR, H - padB); ctx.stroke();
+  ctx.fillStyle = '#7a8699'; ctx.font = '9px monospace';
+  ctx.fillText('err', 2, padT + 7);
+  ctx.fillText('score', W - 34, H - 4);
+  if (!statScatter.length) return;
+  var maxConf = 0, maxErr = 0;
+  statScatter.forEach(function(p) {{ if (p.conf > maxConf) maxConf = p.conf; if (p.err > maxErr) maxErr = p.err; }});
+  maxConf = maxConf || 1; maxErr = maxErr || 1;
+  var pw = W - padL - padR, ph = H - padT - padB;
+  statScatter.forEach(function(p) {{
+    var x = padL + (p.conf / maxConf) * pw;
+    var y = (H - padB) - (p.err / maxErr) * ph;
+    ctx.fillStyle = p.fl ? '#ff5252' : '#00e676';
+    ctx.beginPath(); ctx.arc(x, y, 2.5, 0, Math.PI * 2); ctx.fill();
+  }});
+}}
+
+// Slippy-map tile bounds for the tile whose CENTER is (lat, lon) at zoom z.
+// Candidate lat/lon are FAISS tile centers, so flooring to the tile index and
+// returning that tile's corners gives the exact tile footprint to outline.
+function tileBounds(lat, lon, z) {{
+  var n = Math.pow(2, z);
+  var xt = Math.floor((lon + 180) / 360 * n);
+  var latRad = lat * Math.PI / 180;
+  var yt = Math.floor((1 - Math.asinh(Math.tan(latRad)) / Math.PI) / 2 * n);
+  function lonAt(x) {{ return x / n * 360 - 180; }}
+  function latAt(y) {{ return Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI; }}
+  return {{ north: latAt(yt), south: latAt(yt + 1), west: lonAt(xt), east: lonAt(xt + 1) }};
+}}
+
+function haversineM(lat1, lon1, lat2, lon2) {{
+  var R = 6371000, d = Math.PI / 180;
+  var dLat = (lat2 - lat1) * d, dLon = (lon2 - lon1) * d;
+  var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(lat1 * d) * Math.cos(lat2 * d) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * R * Math.asin(Math.sqrt(a));
+}}
+
+// Index of the candidate the verifier actually SELECTED this frame = the tile its
+// refined estimate sits in (closest candidate center to the estimate). After
+// rerank this is often NOT FAISS rank-0. Returns -1 when held / no estimate.
+function selectedCandidateIndex(ev) {{
+  var est = ev.estimated_position;
+  var cands = ev.candidates || [];
+  if (!est || !cands.length) return -1;
+  var best = -1, bestD = Infinity;
+  cands.forEach(function(c, i) {{
+    var dd = haversineM(est.lat, est.lon, c.lat, c.lon);
+    if (dd < bestD) {{ bestD = dd; best = i; }}
+  }});
+  return best;
+}}
+
+function resetFaissPanel() {{
+  var el = document.getElementById('faiss-results');
+  if (el) el.innerHTML = '<div style="color:#7a8699;">no flight data</div>';
+}}
+
+// Live FAISS top-K table: distance/score per candidate + which tile is actually
+// closest to truth (the geographic winner), so you can SEE whether retrieval is
+// correct and whether the verifier had to rerank.
+function renderFaissPanel(ev) {{
+  var el = document.getElementById('faiss-results');
+  if (!el) return;
+  var cands = ev.candidates || [];
+  if (!cands.length) {{ el.innerHTML = '<div style="color:#7a8699;">no candidates</div>'; return; }}
+  var truth = ev.true_position;
+  var selIdx = selectedCandidateIndex(ev);
+  var minErr = Infinity, minIdx = -1;
+  var errs = cands.map(function(c, i) {{
+    if (!truth) return null;
+    var e = haversineM(truth.lat, truth.lon, c.lat, c.lon);
+    if (e < minErr) {{ minErr = e; minIdx = i; }}
+    return e;
+  }});
+  var html = '<div style="color:#7a8699;margin-bottom:4px;">top-' + cands.length +
+    ' @ z' + (ev.zoom == null ? '?' : ev.zoom) + '  (green = selected winner, ✓ = closest to truth)</div>';
+  html += '<table><thead><tr><th>rank</th><th>tile</th><th>dist</th><th>score</th><th>err m</th></tr></thead><tbody>';
+  cands.forEach(function(c, i) {{
+    var rowStyle = (i === selIdx) ? ' style="color:#00e676;font-weight:600;"' : '';
+    html += '<tr' + rowStyle + '>' +
+      '<td>' + c.rank + ((i === minIdx) ? ' ✓' : '') + '</td>' +
+      '<td>' + (c.tile_id == null ? '-' : c.tile_id) + '</td>' +
+      '<td>' + (c.distance == null ? '-' : Number(c.distance).toFixed(4)) + '</td>' +
+      '<td>' + (c.score == null ? '-' : Number(c.score).toFixed(3)) + '</td>' +
+      '<td>' + (errs[i] == null ? '-' : errs[i].toFixed(0)) + '</td>' +
+      '</tr>';
+  }});
+  html += '</tbody></table>';
+  if (truth && minIdx >= 0) {{
+    var ok = (minIdx === 0);
+    html += '<div style="margin-top:4px;color:' + (ok ? '#8bc34a' : '#ff7043') + ';">' +
+      (ok
+        ? 'top-1 IS the closest tile ✓'
+        : 'closest tile is rank ' + cands[minIdx].rank + ' — top-1 is ' +
+          (errs[0] == null ? '?' : errs[0].toFixed(0)) + ' m from truth') +
+      '</div>';
+  }}
+  el.innerHTML = html;
+}}
+
+function drawFlightEvent(ev) {{
+  document.getElementById('flight-frame').textContent =
+    (ev.frame_index + 1) + ' / ' + ev.total_frames + ' @ ' + ev.t_sec.toFixed(1) + 's';
+  document.getElementById('flight-error').textContent = formatMeters(ev.error_m);
+
+  if (ev.frame_index > flightLastPlotFrame) {{
+    flightLastPlotFrame = ev.frame_index;
+    if (ev.error_m !== null && ev.error_m !== undefined) {{
+      flightErrorSeries.push({{f: ev.frame_index, e: ev.error_m}});
+      document.getElementById('eg-cur').textContent = formatMeters(ev.error_m);
+      drawErrorGraph();
+    }}
+  }}
+
+  if (ev.footprint && ev.footprint.length) {{
+    var footprint = ev.footprint.map(function(p) {{ return [p.lat, p.lon]; }});
+    if (footprintLayer) map.removeLayer(footprintLayer);
+    footprintLayer = L.polygon(footprint, {{
+      color: '#00e5ff', weight: 2, fillColor: '#00e5ff', fillOpacity: 0.12
+    }}).addTo(map).bindTooltip('camera footprint');
+  }}
+
+  var debug = ev.matcher_debug || {{}};
+  var bounds = debug.mosaic_crop_bounds;
+  if (bounds && bounds.polygon && bounds.polygon.length) {{
+    var comparePoly = bounds.polygon.map(function(p) {{ return [p.lat, p.lon]; }});
+    if (compareAreaLayer) map.removeLayer(compareAreaLayer);
+    compareAreaLayer = L.polygon(comparePoly, {{
+      color: '#ffd54f', weight: 2, fillColor: '#ffd54f', fillOpacity: 0.14
+    }}).addTo(map).bindTooltip('search/compare area ' + cropSizeText(debug));
+    if (footprintLayer) footprintLayer.bringToFront();
+  }}
+
+  if (ev.true_position) {{
+    var trueLatLng = [ev.true_position.lat, ev.true_position.lon];
+    if (!trueMarker) {{
+      trueMarker = L.marker(trueLatLng, {{ icon: markerIcon('#00e676') }}).addTo(map).bindTooltip('truth');
+    }} else {{
+      trueMarker.setLatLng(trueLatLng);
+    }}
+  }}
+
+  if (ev.estimated_position) {{
+    var estLatLng = [ev.estimated_position.lat, ev.estimated_position.lon];
+    if (!estimatedMarker) {{
+      estimatedMarker = L.marker(estLatLng, {{ icon: markerIcon('#ff5252') }}).addTo(map).bindTooltip('VBN');
+    }} else {{
+      estimatedMarker.setLatLng(estLatLng);
+    }}
+    if (ev.true_position) {{
+      if (errorLine) map.removeLayer(errorLine);
+      errorLine = L.polyline(
+        [[ev.true_position.lat, ev.true_position.lon], estLatLng],
+        {{ color: '#ff5252', weight: 2, dashArray: '5,5' }}
+      ).addTo(map);
+    }}
+  }}
+
+  if (ev.estimated_footprint && ev.estimated_footprint.length) {{
+    var estimatedFootprint = ev.estimated_footprint.map(function(p) {{ return [p.lat, p.lon]; }});
+    if (estimatedFootprintLayer) map.removeLayer(estimatedFootprintLayer);
+    estimatedFootprintLayer = L.polygon(estimatedFootprint, {{
+      color: '#ff52aa', weight: 2, fillColor: '#ff52aa', fillOpacity: 0.12
+    }}).addTo(map).bindTooltip('matched camera footprint');
+  }}
+
+  candidateLayer.clearLayers();
+  var candZoom = ev.zoom;
+  var selIdx = selectedCandidateIndex(ev);        // verifier's winning tile (not raw FAISS top-1)
+  (ev.candidates || []).slice(0, 5).forEach(function(c, i) {{
+    var isBest = (i === selIdx);                  // GREEN = selected winner the estimate sits in
+    var col = isBest ? '#00e676' : '#c9a227';     // winner GREEN, other candidates dim gold
+    var tip = (isBest ? 'SELECTED · ' : '') + 'rank ' + c.rank +
+      ' | score ' + (c.score === null || c.score === undefined ? '-' : c.score.toFixed(3)) +
+      (c.distance === null || c.distance === undefined ? '' : ' | dist ' + c.distance.toFixed(3)) +
+      (c.tile_id === null || c.tile_id === undefined ? '' : ' | tile ' + c.tile_id);
+    if (candZoom !== null && candZoom !== undefined) {{
+      var b = tileBounds(c.lat, c.lon, candZoom);
+      L.rectangle([[b.south, b.west], [b.north, b.east]], {{
+        color: col, weight: isBest ? 2 : 1, fillColor: col, fillOpacity: isBest ? 0.20 : 0.07
+      }}).addTo(candidateLayer).bindTooltip(tip);
+    }}
+    L.circleMarker([c.lat, c.lon], {{
+      radius: 3, color: col, fillColor: col, fillOpacity: 0.9, weight: 1
+    }}).addTo(candidateLayer).bindTooltip(tip);
+  }});
+
+  if (ev.camera_frame_b64) {{
+    var format = (ev.camera_frame_format || 'JPEG').toLowerCase();
+    var img = document.getElementById('camera-frame');
+    img.src = 'data:image/' + format + ';base64,' + ev.camera_frame_b64;
+    document.getElementById('camera-wrap').style.display = 'block';
+    document.getElementById('camera-empty').style.display = 'none';
+  }}
+  renderFaissPanel(ev);
+  accumulateFlightStats(ev);
+  updateLightGlueViz(ev);
+}}
+
+function updateLightGlueViz(ev) {{
+  var enabled = document.getElementById('flight-lightglue-viz').checked;
+  var debug = ev.matcher_debug;
+  if (!enabled) {{
+    document.getElementById('lightglue-status').textContent = 'off';
+    clearLightGlueCanvas();
+    hideMatchPair();
+    renderVerifyTable(null);
+    return;
+  }}
+
+  if (!debug) {{
+    document.getElementById('lightglue-status').textContent = ev.matcher === 'lightglue' ? 'no data' : 'matcher is ' + ev.matcher;
+    clearLightGlueCanvas();
+    hideMatchPair();
+    renderVerifyTable(null);
+    return;
+  }}
+
+  document.getElementById('lightglue-status').textContent = 'on';
+  document.getElementById('lightglue-matches').textContent = debug.n_matches ?? '-';
+  document.getElementById('lightglue-inliers').textContent = debug.n_inliers ?? '-';
+  document.getElementById('lightglue-query-kp').textContent = debug.n_kp_query ?? '-';
+  document.getElementById('lightglue-mosaic-kp').textContent = debug.n_kp_mosaic ?? '-';
+  document.getElementById('lightglue-score').textContent =
+    debug.score === null || debug.score === undefined ? '-' : debug.score.toFixed(3);
+  clearLightGlueCanvas();
+  showBackendMatchViz(debug);
+  renderVerifyTable(debug);
+}}
+
+// Comparative accept/reject table: every candidate the verifier checked this
+// frame, with inliers/score and why it passed or failed. Shows the geometric
+// decision that picked the winning tile and dropped the false locks.
+function renderVerifyTable(debug) {{
+  var el = document.getElementById('lightglue-verify');
+  if (!el) return;
+  var v = debug && debug.verify;
+  var checks = v && v.checks;
+  if (!checks || !checks.length) {{ el.innerHTML = ''; return; }}
+  var html = '<div style="color:#7a8699;margin-top:6px;">verify: ' +
+    (v.accepted || 0) + '/' + (v.checked || checks.length) + ' accepted</div>';
+  html += '<table><thead><tr><th>rank</th><th>tile</th><th>inl</th><th>score</th><th>status</th></tr></thead><tbody>';
+  checks.forEach(function(c) {{
+    var ok = c.accepted;
+    var col = ok ? '#00e676' : '#ff7043';
+    var reason = (c.reason === 'weak_geometry') ? 'weak' : (c.reason === 'no_match' ? 'no match' : c.reason);
+    html += '<tr style="color:' + col + ';">' +
+      '<td>' + c.rank + '</td>' +
+      '<td>' + (c.source_id == null ? '-' : c.source_id) + '</td>' +
+      '<td>' + c.n_inliers + '</td>' +
+      '<td>' + Number(c.score).toFixed(3) + '</td>' +
+      '<td>' + (ok ? '✓ accept' : '✗ ' + reason) + '</td>' +
+      '</tr>';
+  }});
+  html += '</tbody></table>';
+  el.innerHTML = html;
+}}
+
+function clearLightGlueCanvas() {{
+  var canvas = document.getElementById('lightglue-canvas');
+  var ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+}}
+
+function drawLightGlueKeypoints(points) {{
+  var canvas = document.getElementById('lightglue-canvas');
+  var ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = '#8bc34a';
+  ctx.fillStyle = 'rgba(139, 195, 74, 0.85)';
+  points.forEach(function(p) {{
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }});
+}}
+
+function hideMatchPair() {{
+  var wrap = document.getElementById('match-wrap');
+  if (wrap) wrap.style.display = 'none';
+}}
+
+function showBackendMatchViz(debug) {{
+  var wrap = document.getElementById('match-wrap');
+  var img = document.getElementById('match-viz');
+  if (!wrap) return;
+  if (!debug || !debug.match_viz_b64) {{
+    wrap.style.display = 'none';
+    return;
+  }}
+  img.src = 'data:image/' + (debug.match_viz_format || 'jpeg') + ';base64,' + debug.match_viz_b64;
+  wrap.style.display = 'block';
+}}
+
+document.getElementById('flight-lightglue-viz').addEventListener('change', function() {{
+  if (!this.checked) clearLightGlueCanvas();
+  pollFlight();
+}});
+
+function markerIcon(color) {{
+  return L.divIcon({{
+    className: '',
+    html: '<div style="width:14px;height:14px;border-radius:50%;background:' + color +
+      ';border:2px solid #111;box-shadow:0 0 0 2px rgba(255,255,255,0.75);"></div>',
+    iconSize: [18, 18],
+    iconAnchor: [9, 9]
+  }});
+}}
+
+function formatMeters(value) {{
+  if (value === null || value === undefined || !isFinite(value)) return '-';
+  if (value >= 1000) return (value / 1000).toFixed(2) + ' km';
+  return value.toFixed(1) + ' m';
+}}
+
+function resetErrorGraph() {{
+  flightErrorSeries = [];
+  flightLastPlotFrame = -1;
+  var cur = document.getElementById('eg-cur');
+  var mx = document.getElementById('eg-max');
+  var mn = document.getElementById('eg-mean');
+  if (cur) cur.textContent = '-';
+  if (mx) mx.textContent = '-';
+  if (mn) mn.textContent = '-';
+  drawErrorGraph();
+}}
+
+function drawErrorGraph() {{
+  var c = document.getElementById('error-graph-canvas');
+  if (!c) return;
+  var ctx = c.getContext('2d');
+  var W = c.width, H = c.height;
+  var padL = 30, padB = 16, padT = 6, padR = 6;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#10141c';
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#33405a';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padL, padT);
+  ctx.lineTo(padL, H - padB);
+  ctx.lineTo(W - padR, H - padB);
+  ctx.stroke();
+  ctx.fillStyle = '#7a8aa5';
+  ctx.font = '9px sans-serif';
+  ctx.fillText('err(m)', 2, 11);
+
+  var n = flightErrorSeries.length;
+  if (n === 0) {{
+    ctx.fillStyle = '#7a8aa5';
+    ctx.font = '11px sans-serif';
+    ctx.fillText('no data', padL + 10, H / 2);
+    return;
+  }}
+
+  var maxE = 0;
+  for (var i = 0; i < n; i++) {{
+    if (flightErrorSeries[i].e > maxE) maxE = flightErrorSeries[i].e;
+  }}
+  if (maxE <= 0) maxE = 1;
+  var plotH = (H - padB - padT);
+  var plotW = (W - padR - padL);
+  var yScale = plotH / maxE;
+  var xScale = plotW / Math.max(1, n - 1);
+
+  // Max error reference line (red, dashed).
+  var ymax = (H - padB) - maxE * yScale;
+  ctx.strokeStyle = '#ff5252';
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.moveTo(padL, ymax);
+  ctx.lineTo(W - padR, ymax);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#ff8a8a';
+  ctx.font = '10px sans-serif';
+  ctx.fillText(maxE.toFixed(0) + 'm', padL + 3, ymax < 12 ? 12 : ymax - 3);
+
+  // Error series (cyan).
+  ctx.strokeStyle = '#00e5ff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (var j = 0; j < n; j++) {{
+    var x = padL + j * xScale;
+    var y = (H - padB) - flightErrorSeries[j].e * yScale;
+    if (j === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }}
+  ctx.stroke();
+}}
+
+function cropSizeText(debug) {{
+  if (!debug || !debug.mosaic_crop_size || debug.mosaic_crop_size.length < 2) return '-';
+  return Math.round(debug.mosaic_crop_size[0]) + ' x ' + Math.round(debug.mosaic_crop_size[1]) + ' px';
+}}
+
+// Existing regions
+var regions = {json.dumps(regions)};
+var regionsDiv = document.getElementById('regions');
+
+// Merge per-zoom region boxes that cover the same area into one footprint, so
+// downloading a region at several zooms no longer stacks translucent red boxes.
+function boxesOverlap(a, b) {{
+  var pad = 0.02;
+  return !(a.lat_max + pad < b.lat_min || b.lat_max + pad < a.lat_min ||
+           a.lon_max + pad < b.lon_min || b.lon_max + pad < a.lon_min);
+}}
+
+var footprints = regions.map(function(r) {{
+  return {{
+    lat_min: r.lat_min, lat_max: r.lat_max,
+    lon_min: r.lon_min, lon_max: r.lon_max,
+    zooms: [r.zoom], tiles: r.count,
+    center: r.center.slice()
+  }};
+}});
+
+var mergedSomething = true;
+while (mergedSomething) {{
+  mergedSomething = false;
+  for (var i = 0; i < footprints.length && !mergedSomething; i++) {{
+    for (var j = i + 1; j < footprints.length; j++) {{
+      if (boxesOverlap(footprints[i], footprints[j])) {{
+        var a = footprints[i], b = footprints[j];
+        a.lat_min = Math.min(a.lat_min, b.lat_min);
+        a.lat_max = Math.max(a.lat_max, b.lat_max);
+        a.lon_min = Math.min(a.lon_min, b.lon_min);
+        a.lon_max = Math.max(a.lon_max, b.lon_max);
+        a.tiles += b.tiles;
+        b.zooms.forEach(function(z) {{ if (a.zooms.indexOf(z) < 0) a.zooms.push(z); }});
+        a.center = [(a.lat_min + a.lat_max) / 2, (a.lon_min + a.lon_max) / 2];
+        footprints.splice(j, 1);
+        mergedSomething = true;
+        break;
+      }}
+    }}
+  }}
+}}
+
+function zoomLabel(zooms) {{
+  zooms.sort(function(x, y) {{ return x - y; }});
+  if (zooms.length === 1) return 'z' + zooms[0];
+  var contiguous = true;
+  for (var k = 1; k < zooms.length; k++) {{
+    if (zooms[k] !== zooms[k - 1] + 1) {{ contiguous = false; break; }}
+  }}
+  return contiguous ? ('z' + zooms[0] + '-' + zooms[zooms.length - 1])
+                    : ('z' + zooms.join(', z'));
+}}
+
+footprints.forEach(function(f) {{
+  var bounds = [[f.lat_min - 0.01, f.lon_min - 0.01],
+                [f.lat_max + 0.01, f.lon_max + 0.01]];
+  L.rectangle(bounds, {{
+    color: '#ff5252', weight: 2, opacity: 0.9,
+    fillColor: '#ff5252', fillOpacity: 0.06, dashArray: '6,4'
+  }}).addTo(map);
+
+  var distKm = Math.round(Math.max(
+    (f.lat_max - f.lat_min) * 111,
+    (f.lon_max - f.lon_min) * 111 * Math.cos(f.center[0] * Math.PI / 180)
+  ));
+
+  var btn = document.createElement('button');
+  btn.textContent = zoomLabel(f.zooms) + ' | ' + f.tiles.toLocaleString() + ' tiles | ~'
+    + distKm + 'km | ' + f.center[0].toFixed(1) + ', ' + f.center[1].toFixed(1);
+  btn.onclick = function() {{ map.fitBounds(bounds, {{padding: [50, 50]}}); }};
+  regionsDiv.appendChild(btn);
+}});
+
+var regionCountEl = document.getElementById('region-count');
+if (regionCountEl) regionCountEl.textContent = footprints.length;
+
+if (regions.length > 0) {{
+  var allBounds = [];
+  regions.forEach(function(r) {{
+    allBounds.push([r.lat_min, r.lon_min]);
+    allBounds.push([r.lat_max, r.lon_max]);
+  }});
+  map.fitBounds(allBounds, {{padding: [50, 50]}});
+}}
+
+var PANEL_POS_KEY = 'atlasPanelPos:';
+var panelTopZ = 1000;
+
+function applyPanelPos(panel, left, top) {{
+  panel.style.left = left + 'px';
+  panel.style.top = top + 'px';
+  panel.style.right = 'auto';
+  panel.style.bottom = 'auto';
+  panel.style.transform = 'none';
+}}
+
+function loadPanelPos(id) {{
+  try {{
+    var raw = localStorage.getItem(PANEL_POS_KEY + id);
+    return raw ? JSON.parse(raw) : null;
+  }} catch (e) {{ return null; }}
+}}
+
+function savePanelPos(id, left, top) {{
+  try {{
+    localStorage.setItem(PANEL_POS_KEY + id, JSON.stringify({{left: left, top: top}}));
+  }} catch (e) {{}}
+}}
+
+function clearPanelPos(panel) {{
+  try {{ localStorage.removeItem(PANEL_POS_KEY + panel.id); }} catch (e) {{}}
+  panel.style.left = '';
+  panel.style.top = '';
+  panel.style.right = '';
+  panel.style.bottom = '';
+  panel.style.transform = '';
+}}
+
+// Keep at least a sliver of the panel (and its draggable title) on screen.
+function clampPanel(panel, left, top) {{
+  var margin = 40;
+  var maxLeft = window.innerWidth - margin;
+  var maxTop = window.innerHeight - margin;
+  var minLeft = margin - panel.offsetWidth;
+  return {{
+    left: Math.max(minLeft, Math.min(left, maxLeft)),
+    top: Math.max(0, Math.min(top, maxTop))
+  }};
+}}
+
+function makePanelDraggable(panel, handle) {{
+  var saved = loadPanelPos(panel.id);
+  if (saved) {{
+    var c = clampPanel(panel, saved.left, saved.top);
+    applyPanelPos(panel, c.left, c.top);
+  }}
+
+  handle.addEventListener('pointerdown', function(e) {{
+    if (e.target.closest('.panel-collapse')) return;  // let the collapse button work
+    if (e.button) return;  // primary button only
+    var rect = panel.getBoundingClientRect();
+    applyPanelPos(panel, rect.left, rect.top);  // normalize right/bottom/transform to left/top
+    panel.style.zIndex = ++panelTopZ;  // bring to front
+    panel.classList.add('dragging');
+    var startX = e.clientX, startY = e.clientY;
+    var origLeft = rect.left, origTop = rect.top;
+    handle.setPointerCapture(e.pointerId);
+    e.preventDefault();
+
+    function onMove(ev) {{
+      var c = clampPanel(panel, origLeft + (ev.clientX - startX), origTop + (ev.clientY - startY));
+      applyPanelPos(panel, c.left, c.top);
+    }}
+    function onUp() {{
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      panel.classList.remove('dragging');
+      savePanelPos(panel.id, parseFloat(panel.style.left) || 0, parseFloat(panel.style.top) || 0);
+    }}
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+  }});
+
+  // Double-click the title bar to snap a panel back to its default spot.
+  handle.addEventListener('dblclick', function(e) {{
+    if (e.target.closest('.panel-collapse')) return;
+    clearPanelPos(panel);
+  }});
+}}
+
+function setupCollapsiblePanels() {{
+  document.querySelectorAll('.panel').forEach(function(panel) {{
+    if (panel.dataset.collapsibleReady === '1') return;
+    panel.dataset.collapsibleReady = '1';
+
+    var titleNode = null;
+    Array.from(panel.children).some(function(child) {{
+      if (child.tagName === 'H3' || child.tagName === 'B') {{
+        titleNode = child;
+        return true;
+      }}
+      return false;
+    }});
+
+    var title = document.createElement('div');
+    title.className = 'panel-title';
+    if (titleNode) {{
+      panel.removeChild(titleNode);
+      title.appendChild(titleNode);
+    }} else {{
+      var fallback = document.createElement('b');
+      fallback.textContent = panel.id || 'Panel';
+      title.appendChild(fallback);
+    }}
+
+    var button = document.createElement('button');
+    button.className = 'panel-collapse';
+    button.type = 'button';
+    button.textContent = panel.classList.contains('collapsed') ? '+' : '-';
+    button.onclick = function() {{
+      panel.classList.toggle('collapsed');
+      button.textContent = panel.classList.contains('collapsed') ? '+' : '-';
+      setTimeout(function() {{ map.invalidateSize(); }}, 50);
+    }};
+    title.appendChild(button);
+
+    var body = document.createElement('div');
+    body.className = 'panel-body';
+    while (panel.firstChild) {{
+      body.appendChild(panel.firstChild);
+    }}
+    panel.appendChild(title);
+    panel.appendChild(body);
+
+    makePanelDraggable(panel, title);
+  }});
+}}
+
+setupCollapsiblePanels();
+refreshRouteSelect();
+refreshTileZoomOptions(true);
+loadDefaultRoute();
+
+// Keep Atlas synchronized even when a test flight is started externally.
+pollFlight();
+setInterval(pollFlight, 1000);
+</script>
+</body>
+</html>"""
+
+
+class TileHandler(http.server.SimpleHTTPRequestHandler):
+    db_path = "data/tile_db.sqlite"
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+
+        if parsed.path == "/" or parsed.path == "/index.html":
+            html = make_html(self.db_path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode())
+            return
+
+        if parsed.path == "/backend":
+            html = make_backend_html()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode())
+            return
+
+        if parsed.path == "/match-detail":
+            html = make_match_detail_html(self.db_path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode())
+            return
+
+        # Tile image: /tiles/{z}/{x}/{y}.png
+        if parsed.path.startswith("/tiles/"):
+            parts = parsed.path.split("?")[0].strip("/").split("/")
+            if len(parts) == 4:
+                try:
+                    z = int(parts[1])
+                    x = int(parts[2])
+                    y = int(parts[3].replace(".png", ""))
+                except ValueError:
+                    z = x = y = -1
+                if z >= 0:
+                    tile_path = resolve_tile_image_path(self.db_path, z, x, y)
+                    if tile_path is not None and tile_path.exists():
+                        self.send_response(200)
+                        self.send_header("Content-Type", _tile_content_type(tile_path))
+                        self.send_header("Cache-Control", "max-age=3600")
+                        self.end_headers()
+                        self.wfile.write(tile_path.read_bytes())
+                        return
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        # Download API: /api/download?lat_min=...&lat_max=...&lon_min=...&lon_max=...&zoom=...
+        if parsed.path == "/api/download":
+            self._handle_download(parsed)
+            return
+
+        if parsed.path == "/api/download/progress":
+            with download_lock:
+                state = dict(download_state)
+            self._json_response(state)
+            return
+
+        if parsed.path == "/api/test-flight/state":
+            self._json_response(test_flight_session.state())
+            return
+
+        if parsed.path == "/api/test-flight/events":
+            params = parse_qs(parsed.query)
+            try:
+                since = int(params.get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            self._json_response(test_flight_session.events_since(since))
+            return
+
+        if parsed.path == "/api/test-flight/results":
+            state = test_flight_session.state()
+            state["events"] = test_flight_session.events_since(0)["events"]
+            self._json_response(state)
+            return
+
+        if parsed.path == "/api/backend/status":
+            self._json_response(backend_status())
+            return
+
+        if parsed.path == "/api/routes":
+            self._json_response(routes_response())
+            return
+
+        if parsed.path == "/api/tile-zooms":
+            self._json_response(tile_zooms_response())
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+
+        if parsed.path == "/api/test-flight/start":
+            payload = self._read_json_body()
+            route_name = str(payload.get("route_name", "")).strip()
+            if route_name and not payload.get("route"):
+                route = find_route_by_name(route_name)
+                if route is None:
+                    self._json_response({"error": f"Route not found: {route_name}"}, 404)
+                    return
+                payload["route"] = route["points"]
+            data, code = test_flight_session.start(payload)
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/test-flight/stop":
+            data, code = test_flight_session.stop()
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/test-flight/pause":
+            data, code = test_flight_session.pause()
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/test-flight/resume":
+            data, code = test_flight_session.resume()
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/low-rate/query":
+            data, code = low_rate_query_response(self._read_json_body())
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/routes/save":
+            payload = self._read_json_body()
+            try:
+                route = save_named_route(
+                    str(payload.get("name", "")),
+                    _parse_route_payload(payload.get("route", payload.get("points"))),
+                )
+            except ValueError as exc:
+                self._json_response({"error": str(exc)}, 400)
+                return
+            self._json_response({"ok": True, "route": route, "routes": routes_response()["routes"]})
+            return
+
+        if parsed.path == "/api/routes/delete":
+            payload = self._read_json_body()
+            name = str(payload.get("name", "")).strip()
+            if name == "Default Line":
+                self._json_response({"error": "Default route cannot be deleted."}, 400)
+                return
+            deleted = delete_named_route(name)
+            self._json_response({"ok": True, "deleted": deleted, "routes": routes_response()["routes"]})
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+    def _handle_download(self, parsed):
+        params = parse_qs(parsed.query)
+        try:
+            lat_min = float(params["lat_min"][0])
+            lat_max = float(params["lat_max"][0])
+            lon_min = float(params["lon_min"][0])
+            lon_max = float(params["lon_max"][0])
+            zoom = int(params["zoom"][0])
+        except (KeyError, ValueError, IndexError) as e:
+            self._json_response({"error": f"Bad params: {e}"}, 400)
+            return
+
+        n_tiles = tile_count_for_bbox(lat_min, lat_max, lon_min, lon_max, zoom)
+        if n_tiles > 50000:
+            self._json_response({"error": f"Too many tiles: {n_tiles} (max 50000)"}, 400)
+            return
+
+        with download_lock:
+            already_running = download_state["active"]
+            if not already_running:
+                download_state.update({
+                    "active": True,
+                    "done": 0,
+                    "total": n_tiles,
+                    "downloaded": 0,
+                    "total_in_db": 0,
+                    "elapsed": 0.0,
+                    "zoom": zoom,
+                    "finished": False,
+                    "error": None,
+                })
+
+        if already_running:
+            self._json_response({"error": "A download is already running."}, 409)
+            return
+
+        logger.info("API download: z%d [%.3f,%.3f]x[%.3f,%.3f] = %d tiles",
+                     zoom, lat_min, lat_max, lon_min, lon_max, n_tiles)
+
+        worker = threading.Thread(
+            target=_run_download,
+            args=(lat_min, lat_max, lon_min, lon_max, zoom),
+            daemon=True,
+        )
+        worker.start()
+
+        self._json_response({"started": True, "total": n_tiles, "zoom": zoom}, 202)
+
+    def _read_json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except json.JSONDecodeError:
+            return {}
+
+    def _json_response(self, data, code=200):
+        body = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", len(body))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+def main():
+    # Run from the repo root so relative paths ("configs", "data") resolve
+    # regardless of where the server is launched — otherwise the dataset list
+    # and config loading silently fall back / fail.
+    os.chdir(REPO_ROOT)
+
+    parser = argparse.ArgumentParser(description="View and download tiles on an interactive map")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--db", default=str(DB_PATH))
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+
+    TileHandler.db_path = args.db
+
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", args.port), TileHandler)
+    url = f"http://localhost:{args.port}"
+
+    logger.info("Tile viewer running at %s", url)
+    logger.info("  - Draw a rectangle to download new tiles")
+    logger.info("  - Draw a polyline to run a VBN test flight")
+    logger.info("  - Press Ctrl+C to stop")
+
+    if not args.no_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Shutting down")
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

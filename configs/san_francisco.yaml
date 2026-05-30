@@ -1,0 +1,30 @@
+# Small San Francisco dataset for quick local experiments.
+
+area_of_interest:
+  name: "san_francisco_test"
+  lat_min: 37.77
+  lat_max: 37.79
+  lon_min: -122.42
+  lon_max: -122.40
+
+tiles:
+  zoom: 17
+  source: "esri"
+  output_dir: "data/sf_backup/tiles"
+  download_delay: 0.1
+  image_format: "png"
+
+database:
+  path: "data/sf_backup/tile_db.sqlite"
+
+features:
+  model: "dinov2_vitb14"
+  batch_size: 32
+  device: "auto"
+  store_path: "data/sf_backup/features.h5"
+
+matching:
+  index_type: "flat"
+  top_k: 5
+  index_path: "data/sf_backup/faiss.index"
+  metadata_path: "data/sf_backup/faiss_metadata.npy"

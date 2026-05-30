@@ -1,0 +1,67 @@
+
+################################
+Mevcut projede high frequency and low frequency konum üretecek 2 adet temel modül var diyebilir miyiz ? 
+    - Eğer cevap evet ise bu modüller nedir ?
+    - Hayır ise nasıl bir yapı var kısaca
+
+Projenin asıl fikri tam oturmamış durumda diye düşünüyorum.
+Proje içerisinde iki adet core module olacak biri low_frequency_localizer biri high_frequency_localizer şeklinde.
+Bu core moduller yüksek ve düşük fps değerlerinde konum üretecek.
+High frequency modülü Lightglue gibi iki frame arasından camera replacement ile konum / hız hesabı yapacak
+Low frequency modülü ise "visual place recognition" benzeri drift correction ve reference location detection tarzı doğrulama işlemlerini gerçekleştirecek.
+Bu yapı hakkında ne düşünüyorsun. Daha iyi bir önerin var mı ? İyi kötü yönleri nelerdir?
+################################
+
+FAISS nedir ? Ne işe yarıyor proje içerisinde.
+quick_faiss, template_smoke, patch_matcher, lightglue_test, no_gate_baseline
+    - Bu modülleri teker teker anlat, ne işe yarıyor neden kullanıyoruz, neden bunları seçtik.
+    - Avantaj / dezavantajları neler
+
+
+Lightglue eğer match yapamazsa kendini kurtamıyor.
+    - Lightglue önceki frame ile bir match yaparak replacement üretmesi gerekiyor.
+    - Mevcut durumda harita üzerinden kıyas yapıyor.
+    - Bu yapıyı neden bu şekilde kurmuş olabiliriz.
+    
+-------------------------------------
+These two modules should work complately independent from each others. (high and low frequency localizer)
+These modules can contain different algorithms and models inside like low_frequency_localizer can be Lightglue, and INS sensor or optical_flow based solution etc. 
+Because of that the class should be configurable depentdent on the requested algorithms
+It is also very helpful for us to compare different model and algoritms results with each other to decide which one is better.
+There should another module responsible to fuse different location informations into a single usable location.
+We may find names for high_frequency_localizer, low_frequency_localizer, location_fuser or just use these names which is clear to understand. You give me possible names still.
+
+
+
+LowRateAnyLocRelocalizer = DINOv2 backbone + hard-VLAD aggregation + FAISS cosine retrieval + koşullu geometric verification + fusion-owned final state. 
+
+AnyLoc-VLAD-DINOv2 - Nedir
+XFeat
+
+
+
+DINOv3 ile çalışırken gene haritadaki birebir görüntüyü kesip kamera görüntüsü olarak kullanıyoruz.
+Bu durumda konumlandırmanın çok daha iyi(birebir aynı görüntü dolayısı ile ) olması gerekmez mi ?
+Ben neredeyse hiç hata olmadan %100 bulur gibi bir düşünceye sahiptim görüntülerin eşlenik olması dolayısı ile
+
+Neden direkt benim konumumun üstüne tahmin yapamıyorda belirli bir aralık içerisinde tahmin yapıyor.
+Sarı noktaların benim etrafımda toplanması iyi demiştin. Bu sarı noktalar nedir ve benim etrafımda toplanması ne demek
+
+
+
+Benckmark route miktarını arttıralım, ben kendim test-1 test-2 şeklinde ekleme yapacağım. Bu rotaları benckmark listesine ekle.
+
+Kullanılan metricleri tekrar gözden geçirelim. metric.md gibi bir dosya oluştur ve hangi modül için hangi metricleri nasıl kullandığımız hiç bilmeyen biri anlayacak şekilde açıkla. 
+Bencmark sonuçlarını nasıl görüp modülün düzgün çıktı ürettiğini kontrol edebilirim bunu da tekrar anlat. 
+Ayrıca görsel olarak manual test yaptığım zaman modülün uçtan uça düzgün çalıştığını görebilmek istiyorum. 
+    Örneğin şuan camera frame görüntüsünü görüyorum ama diğer aşamaları görselleştirmiyoruz. 
+    DINOv3 ve FAISS kısmında görselleştirilebilecek bir yapı var mı ?
+    Olası tile merkezleri sarı nokta şeklinde, bunu tile merkezi ve tile komple görselleştirecek şekilde yapalım.
+    Hata grafiği ekledik, bunun gibi modülün başarımını kullanıcıya ispatlayacak bilgilendirmeleri görselleştirebiliriz.
+
+    LightglueValidation kısmının karşılaştırmalı görselleştirilmiyor, bu kısımda zaten var olan Lightglue visualize penceresinde görselleştirme yapılabilir.
+    Bu ürün bittiği zaman müşteriye ıspat için kullanılabilecek çıktılar üretebilmek gerekli
+
+
+SON SORULACAK
+Mevcut durumu kaydet. Sıradaki adım ne olmalı, en son planımız neydi nerede kaldık ? Bu modül bitti diyebilir miyiz ? Testler makul ve başarılı sonuç elde ettik. Kamera gerçek seneryoda bu kadar benzer olmayacak farkındayım, o sonraki aşamada önce yapıyı tam kuralım. 

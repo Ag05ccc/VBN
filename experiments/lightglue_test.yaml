@@ -1,0 +1,15 @@
+name: lightglue_test
+description: "SuperPoint + LightGlue matcher test run."
+
+parameters:
+  duration: 120
+  dt: 0.1
+  record_hz: 2.0
+  alt_ft: 500
+  fov: 60
+  route: rectangle
+  no_attitude_warp: true
+  lightglue: true
+  search_radius: 500
+  min_score: 0.3
+  no_final_window: true

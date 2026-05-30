@@ -1,0 +1,48 @@
+# ─── Virtual environments ───────────────────────────────────────────
+.venv/
+vns-env/
+vns-env*/
+env/
+venv/
+
+# ─── Generated / downloaded data ────────────────────────────────────
+# Regenerated via Atlas (tile download) + `vns-prepare-dataset`.
+# None of this belongs in version control (tens of GB).
+data/
+Atlas/data/
+*.npy
+*.h5
+*.hdf5
+*.index
+*.faiss
+*.pt
+*.pth
+*.onnx
+*.ckpt
+
+# ─── Generated visual outputs ───────────────────────────────────────
+results/
+
+# ─── Reference PDFs (binary, not source) ────────────────────────────
+*.pdf
+
+# ─── Python ─────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg
+*.egg-info/
+build/
+dist/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# ─── Local tooling / editor / OS ────────────────────────────────────
+.claude/settings.local.json
+.vscode/
+.idea/
+*.swp
+.DS_Store

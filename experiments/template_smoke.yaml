@@ -1,0 +1,15 @@
+name: template_smoke
+description: "Short no-model template matching run for checking the current Atlas-backed pipeline."
+
+parameters:
+  duration: 45
+  dt: 0.1
+  record_hz: 1.0
+  alt_ft: 500
+  fov: 60
+  route: rectangle
+  no_attitude_warp: true
+  template: true
+  search_radius: 800
+  min_score: 0.3
+  no_final_window: true

@@ -1,0 +1,39 @@
+# Legacy VNS Prototype Configuration
+#
+# Prefer named profiles in configs/ for new work:
+#   configs/cappadocia.yaml
+#   configs/atlas_local.yaml
+#
+# This file remains for old scripts and tests that still default to config.yaml.
+
+area_of_interest:
+  name: "cappadocia_mega"
+  lat_min: 38.45
+  lat_max: 38.90
+  lon_min: 34.60
+  lon_max: 35.20
+
+# Previous smaller area (kept for reference):
+# lat_min: 38.62, lat_max: 38.70, lon_min: 34.80, lon_max: 34.92
+
+tiles:
+  zoom: 15              # ~3.7 m/px — good for UAV at 300-1000m AGL
+  source: "esri"        # "esri" | "osm"
+  output_dir: "data/tiles"
+  download_delay: 0.1   # seconds between requests (be polite)
+  image_format: "png"
+
+database:
+  path: "data/tile_db.sqlite"
+
+features:
+  model: "dinov2_vitb14"   # 768-d CLS token; use dinov2_vitl14 for 1024-d
+  batch_size: 32
+  device: "auto"           # "auto" | "cuda" | "cpu"
+  store_path: "data/features.h5"
+
+matching:
+  index_type: "flat"       # "flat" (exact) | "ivf" (approximate, faster for large DBs)
+  top_k: 5
+  index_path: "data/faiss.index"
+  metadata_path: "data/faiss_metadata.npy"
