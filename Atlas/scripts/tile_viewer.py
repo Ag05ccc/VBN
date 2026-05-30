@@ -78,6 +78,9 @@ PROJECT_ROOT = Path(__file__).parent.parent
 OUTPUT_DIR = PROJECT_ROOT / "data" / "tiles"
 DB_PATH = PROJECT_ROOT / "data" / "tile_db.sqlite"
 ROUTES_PATH = PROJECT_ROOT / "data" / "routes.json"
+# Flight recordings (gitignored). One JSONL of event dicts + a manifest.json per
+# run, replayed READ-ONLY by the /replay page (no matcher, no sim).
+RECORDINGS_DIR = PROJECT_ROOT / "recordings"
 
 # Track the current tile download for live progress reporting.
 download_lock = threading.Lock()
@@ -156,15 +159,47 @@ class AtlasTestFlightSession:
         # Set = running, cleared = paused. The worker blocks on this between frames.
         self.resume_event = threading.Event()
         self.resume_event.set()
+        # Recording: when on, each event dict is appended to a JSONL under
+        # RECORDINGS_DIR and a manifest.json summarizes config + metrics.
+        self.record = True
+        self.record_dir: Path | None = None
+        self.record_files: list[dict] = []  # per-route {route, jsonl, frames}
+        # "Record all routes" queue: extra routes to run sequentially with the
+        # same panel config after the current one finishes. Each entry is a
+        # list[(lat, lon)]. Looped at the Atlas layer (the runner is single-route).
+        self.route_queue: list[tuple[str, list[tuple[float, float]]]] = []
+        self.current_route_name: str = "route"
 
     def start(self, payload: dict) -> tuple[dict, int]:
-        route = _parse_route_payload(payload.get("route"))
-        if len(route) < 2:
-            return {"error": "Route must contain at least two waypoints."}, 400
         selected_config = str(payload.get("config", "atlas_local"))
-        route_error = _route_config_aoi_error(selected_config, route)
-        if route_error is not None:
-            return {"error": route_error}, 400
+        record_all = bool(payload.get("record_all_routes", False))
+
+        # "Record all routes": loop the saved routes sequentially with the
+        # current panel config. The first route runs now; the rest are queued
+        # and dispatched by the worker thread as each finishes.
+        route_queue: list[tuple[str, list[tuple[float, float]]]] = []
+        if record_all:
+            saved = [
+                r for r in routes_response()["routes"]
+                if _parse_route_payload(r.get("points")) and len(_parse_route_payload(r.get("points"))) >= 2
+            ]
+            if not saved:
+                return {"error": "No saved routes to record."}, 400
+            for entry in saved:
+                pts = _parse_route_payload(entry.get("points"))
+                err = _route_config_aoi_error(selected_config, pts)
+                if err is not None:
+                    return {"error": f"Route '{entry['name']}': {err}"}, 400
+                route_queue.append((str(entry["name"]), pts))
+            route_name, route = route_queue.pop(0)
+        else:
+            route = _parse_route_payload(payload.get("route"))
+            if len(route) < 2:
+                return {"error": "Route must contain at least two waypoints."}, 400
+            route_error = _route_config_aoi_error(selected_config, route)
+            if route_error is not None:
+                return {"error": route_error}, 400
+            route_name = str(payload.get("route_name") or "route")
 
         tile_zoom = _parse_optional_int(payload.get("tile_zoom"))
         if tile_zoom is not None:
@@ -189,6 +224,18 @@ class AtlasTestFlightSession:
             self.resume_event.set()
             self.started_at = time.time()
             self.finished_at = None
+            self.record = bool(payload.get("record", True))
+            self.record_files = []
+            self.route_queue = route_queue
+            self.current_route_name = route_name
+            # One recording directory per Start; "record all routes" writes one
+            # JSONL per route under it and lists them all in one manifest.
+            if self.record:
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                slug = _slugify(selected_config)
+                self.record_dir = RECORDINGS_DIR / f"{stamp}_{slug}"
+            else:
+                self.record_dir = None
             self.config = {
                 "config": selected_config,
                 "tile_zoom": tile_zoom,
@@ -220,6 +267,12 @@ class AtlasTestFlightSession:
                 "low_rate_uncertainty_m": _parse_optional_float(payload.get("low_rate_uncertainty_m")),
                 "low_rate_run_on_loss": bool(payload.get("low_rate_run_on_loss", True)),
                 "route_points": len(route),
+                # Recording bookkeeping (route-independent; reused for queued routes).
+                "record": self.record,
+                "record_all_routes": record_all,
+                "route_name": route_name,
+                "no_gate": bool(payload.get("no_gate", True)),
+                "use_gpu": bool(payload.get("use_gpu", False)),
             }
             self.modules = {
                 "atlas_session": _module_status("starting", "Received test-flight command"),
@@ -233,38 +286,9 @@ class AtlasTestFlightSession:
                 "runtime_loop": _module_status("pending", ""),
             }
 
-            options = TestFlightOptions(
-                config=self.config["config"],
-                tile_zoom=self.config["tile_zoom"],
-                matcher=self.config["matcher"],
-                route_waypoints=tuple(route),
-                duration_s=self.config["duration_s"],
-                dt=self.config["dt"],
-                record_hz=self.config["record_hz"],
-                alt_ft=self.config["alt_ft"],
-                fov_deg=self.config["fov_deg"],
-                search_radius_m=self.config["search_radius_m"],
-                max_search_radius_m=self.config["max_search_radius_m"],
-                min_score=self.config["min_score"],
-                top_k=self.config["top_k"],
-                include_frames=self.config["include_frames"],
-                include_match_debug=self.config["include_match_debug"],
-                lightglue_verify=self.config["lightglue_verify"],
-                show_lightglue_window=self.config["show_lightglue_window"],
-                lightglue_window_every_n=self.config["lightglue_window_every_n"],
-                lightglue_window_wait_ms=self.config["lightglue_window_wait_ms"],
-                route_until_complete=self.config["route_until_complete"],
-                use_fusion=self.config["use_fusion"],
-                low_rate_every_n=self.config["low_rate_every_n"],
-                fusion_gate_k=self.config["fusion_gate_k"],
-                low_rate_uncertainty_m=self.config["low_rate_uncertainty_m"],
-                low_rate_run_on_loss=self.config["low_rate_run_on_loss"],
-                no_gate=bool(payload.get("no_gate", True)),
-                use_gpu=bool(payload.get("use_gpu", False)),
-            )
             self.thread = threading.Thread(
                 target=self._run,
-                args=(options, self.config["speed"]),
+                args=(route, route_name, self.config["speed"]),
                 daemon=True,
             )
             self.thread.start()
@@ -350,37 +374,132 @@ class AtlasTestFlightSession:
                 "error": self.error,
             }
 
-    def _run(self, options: TestFlightOptions, speed: float) -> None:
-        previous_t: float | None = None
-        try:
-            self._set_module("test_flight_runner", "initializing", "Constructing VBN runtime")
-            runner = TestFlightRunner(options)
-            with self.lock:
-                self.status = "running"
-                self.modules.update({
-                    "atlas_session": _module_status("running", "Streaming VBN events"),
-                    "test_flight_runner": _module_status("ready", "Runtime constructed"),
-                    "tile_database": _module_status("ready", str(runner.db.db_path)),
-                    "tile_mosaic": _module_status(
-                        "ready",
-                        f"z{runner.mosaic.zoom} {runner.mosaic.image.shape[1]}x{runner.mosaic.image.shape[0]}",
-                    ),
-                    "camera_model": _module_status(
-                        "ready",
-                        f"fov={options.fov_deg:g} output=224 attitude_warp={not options.no_attitude_warp}",
-                    ),
-                    "simulation_runner": _module_status(
-                        "ready",
-                        f"{type(runner.sim_bundle.runner).__name__}, {len(runner.sim_bundle.waypoints)} waypoints",
-                    ),
-                    "matcher": _module_status("ready", runner.matcher_bundle.mode),
-                    "runtime_loop": _module_status("running", "Waiting for first frame"),
-                })
+    def _options_for_route(self, route: list[tuple[float, float]]) -> TestFlightOptions:
+        """Build a single-route runner options object from the stored config."""
+        cfg = self.config
+        return TestFlightOptions(
+            config=cfg["config"],
+            tile_zoom=cfg["tile_zoom"],
+            matcher=cfg["matcher"],
+            route_waypoints=tuple(route),
+            duration_s=cfg["duration_s"],
+            dt=cfg["dt"],
+            record_hz=cfg["record_hz"],
+            alt_ft=cfg["alt_ft"],
+            fov_deg=cfg["fov_deg"],
+            search_radius_m=cfg["search_radius_m"],
+            max_search_radius_m=cfg["max_search_radius_m"],
+            min_score=cfg["min_score"],
+            top_k=cfg["top_k"],
+            include_frames=cfg["include_frames"],
+            include_match_debug=cfg["include_match_debug"],
+            lightglue_verify=cfg["lightglue_verify"],
+            show_lightglue_window=cfg["show_lightglue_window"],
+            lightglue_window_every_n=cfg["lightglue_window_every_n"],
+            lightglue_window_wait_ms=cfg["lightglue_window_wait_ms"],
+            route_until_complete=cfg["route_until_complete"],
+            use_fusion=cfg["use_fusion"],
+            low_rate_every_n=cfg["low_rate_every_n"],
+            fusion_gate_k=cfg["fusion_gate_k"],
+            low_rate_uncertainty_m=cfg["low_rate_uncertainty_m"],
+            low_rate_run_on_loss=cfg["low_rate_run_on_loss"],
+            no_gate=bool(cfg.get("no_gate", True)),
+            use_gpu=bool(cfg.get("use_gpu", False)),
+        )
 
+    def _run(self, route: list[tuple[float, float]], route_name: str, speed: float) -> None:
+        """Run one route now, then any queued routes ('record all routes').
+
+        Recording writes one JSONL of event dicts per route under a single
+        per-Start directory and a manifest.json summarizing every route.
+        """
+        try:
+            if self.record and self.record_dir is not None:
+                self.record_dir.mkdir(parents=True, exist_ok=True)
+
+            # First route runs now; queued routes ('record all routes') follow
+            # sequentially with the same config.
+            with self.lock:
+                pending = [(route_name, route)] + list(self.route_queue)
+                self.route_queue = []
+            for name, route_pts in pending:
+                with self.lock:
+                    self.current_route_name = name
+                stopped = self._run_one_route(name, route_pts, speed)
+                if stopped:
+                    break
+
+            with self.lock:
+                if self.status not in {"stopped", "stopping"}:
+                    self.status = "finished"
+                elif self.status == "stopping":
+                    self.status = "stopped"
+                self.finished_at = time.time()
+                self.modules["runtime_loop"] = _module_status(self.status, f"{len(self.events)} frames")
+                self.modules["atlas_session"] = _module_status(self.status, "Test flight ended")
+
+            if self.record and self.record_dir is not None:
+                self._write_manifest()
+            logger.info("Atlas test flight %s: frames=%d", self.status, len(self.events))
+        except Exception as exc:
+            logger.exception("Atlas test flight failed")
+            with self.lock:
+                self.status = "failed"
+                self.error = str(exc)
+                self.finished_at = time.time()
+                self.modules["test_flight_runner"] = _module_status("failed", str(exc))
+                self.modules["runtime_loop"] = _module_status("failed", str(exc))
+
+    def _run_one_route(
+        self, route_name: str, route: list[tuple[float, float]], speed: float
+    ) -> bool:
+        """Stream one route's events. Returns True if a stop was requested."""
+        previous_t: float | None = None
+        options = self._options_for_route(route)
+        # Reset the live event buffer per route so the GUI shows the current run.
+        with self.lock:
+            self.events = []
+            self.latest_event = None
+
+        self._set_module("test_flight_runner", "initializing", "Constructing VBN runtime")
+        runner = TestFlightRunner(options)
+
+        jsonl_path: Path | None = None
+        jsonl_file = None
+        frames_written = 0
+        if self.record and self.record_dir is not None:
+            jsonl_path = self.record_dir / f"{_slugify(route_name)}.jsonl"
+            jsonl_file = jsonl_path.open("w", encoding="utf-8")
+
+        with self.lock:
+            self.status = "running"
+            self.modules.update({
+                "atlas_session": _module_status("running", f"Streaming '{route_name}'"),
+                "test_flight_runner": _module_status("ready", "Runtime constructed"),
+                "tile_database": _module_status("ready", str(runner.db.db_path)),
+                "tile_mosaic": _module_status(
+                    "ready",
+                    f"z{runner.mosaic.zoom} {runner.mosaic.image.shape[1]}x{runner.mosaic.image.shape[0]}",
+                ),
+                "camera_model": _module_status(
+                    "ready",
+                    f"fov={options.fov_deg:g} output=224 attitude_warp={not options.no_attitude_warp}",
+                ),
+                "simulation_runner": _module_status(
+                    "ready",
+                    f"{type(runner.sim_bundle.runner).__name__}, {len(runner.sim_bundle.waypoints)} waypoints",
+                ),
+                "matcher": _module_status("ready", runner.matcher_bundle.mode),
+                "runtime_loop": _module_status("running", "Waiting for first frame"),
+            })
+
+        stop = False
+        try:
             for event in runner.iter_events():
                 with self.lock:
                     if self.stop_requested:
                         self.status = "stopped"
+                        stop = True
                         break
 
                 # Block here while paused (no new frames computed) until resumed/stopped.
@@ -390,9 +509,14 @@ class AtlasTestFlightSession:
                 with self.lock:
                     if self.stop_requested:
                         self.status = "stopped"
+                        stop = True
                         break
 
                 data = event.to_dict()
+                if jsonl_file is not None:
+                    jsonl_file.write(json.dumps(data) + "\n")
+                    jsonl_file.flush()
+                    frames_written += 1
                 with self.lock:
                     self.events.append(data)
                     self.latest_event = data
@@ -409,24 +533,46 @@ class AtlasTestFlightSession:
                     delay = max(0.0, (event.t_sec - previous_t) / speed)
                     time.sleep(min(delay, 2.0))
                 previous_t = event.t_sec
+        finally:
+            if jsonl_file is not None:
+                jsonl_file.close()
 
+        if self.record and jsonl_path is not None:
             with self.lock:
-                if self.status not in {"stopped", "stopping"}:
-                    self.status = "finished"
-                elif self.status == "stopping":
-                    self.status = "stopped"
-                self.finished_at = time.time()
-                self.modules["runtime_loop"] = _module_status(self.status, f"{len(self.events)} frames")
-                self.modules["atlas_session"] = _module_status(self.status, "Test flight ended")
-            logger.info("Atlas test flight %s: frames=%d", self.status, len(self.events))
-        except Exception as exc:
-            logger.exception("Atlas test flight failed")
-            with self.lock:
-                self.status = "failed"
-                self.error = str(exc)
-                self.finished_at = time.time()
-                self.modules["test_flight_runner"] = _module_status("failed", str(exc))
-                self.modules["runtime_loop"] = _module_status("failed", str(exc))
+                events_snapshot = list(self.events)
+            self.record_files.append({
+                "route": route_name,
+                "jsonl": jsonl_path.name,
+                "frames": frames_written,
+                "metrics": _metrics_from_event_dicts(events_snapshot),
+            })
+        return stop
+
+    def _write_manifest(self) -> None:
+        """Write manifest.json summarizing the recorded run(s)."""
+        if self.record_dir is None:
+            return
+        cfg = dict(self.config)
+        first = self.record_files[0] if self.record_files else {}
+        manifest = {
+            "created_at": self.started_at,
+            "created_iso": time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime(self.started_at or time.time())
+            ),
+            "config": cfg,
+            "matcher": cfg.get("matcher"),
+            "dataset": cfg.get("config"),
+            "use_fusion": bool(cfg.get("use_fusion")),
+            "record_all_routes": bool(cfg.get("record_all_routes")),
+            "routes": self.record_files,
+            # Convenience top-level summary (first route) for the list view.
+            "route": first.get("route"),
+            "frames": first.get("frames"),
+            "cep90_m": (first.get("metrics") or {}).get("cep90_m"),
+        }
+        manifest_path = self.record_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        logger.info("Atlas recording saved: %s (%d route(s))", self.record_dir, len(self.record_files))
 
     def _set_module(self, name: str, status: str, detail: str) -> None:
         with self.lock:
@@ -439,6 +585,13 @@ def _module_status(status: str, detail: str) -> dict:
         "detail": detail,
         "updated_at": time.time(),
     }
+
+
+def _slugify(value: str) -> str:
+    """Filesystem-safe slug for recording dir/file names."""
+    cleaned = "".join(c if (c.isalnum() or c in "-_") else "-" for c in str(value).strip())
+    cleaned = "-".join(part for part in cleaned.split("-") if part)
+    return cleaned or "run"
 
 
 def _parse_route_payload(data) -> list[tuple[float, float]]:
@@ -730,6 +883,182 @@ def low_rate_query_response(payload: dict) -> tuple[dict, int]:
     return result, 200
 
 
+# ─── Replay: read-only access to recorded flights ──────────────────────────
+
+def _safe_recording_dir(path: str) -> Path | None:
+    """Resolve a recording directory inside RECORDINGS_DIR (no path traversal).
+
+    ``path`` may be a recording dir name, a relative path under recordings/,
+    or a path to a manifest.json inside one.
+    """
+    if not path:
+        return None
+    candidate = Path(path)
+    if candidate.is_absolute():
+        resolved = candidate
+    else:
+        resolved = (RECORDINGS_DIR / candidate)
+    resolved = resolved.resolve()
+    if resolved.name == "manifest.json":
+        resolved = resolved.parent
+    try:
+        resolved.relative_to(RECORDINGS_DIR.resolve())
+    except ValueError:
+        return None
+    if not resolved.is_dir():
+        return None
+    return resolved
+
+
+def replay_list_response() -> dict:
+    """List recorded flights (newest first) with manifest summaries."""
+    recordings: list[dict] = []
+    if RECORDINGS_DIR.exists():
+        for manifest_path in sorted(RECORDINGS_DIR.glob("*/manifest.json")):
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            rel = manifest_path.parent.relative_to(RECORDINGS_DIR)
+            routes = manifest.get("routes") or []
+            recordings.append({
+                "path": str(rel),
+                "name": str(rel),
+                "created_iso": manifest.get("created_iso"),
+                "created_at": manifest.get("created_at"),
+                "matcher": manifest.get("matcher"),
+                "dataset": manifest.get("dataset"),
+                "use_fusion": bool(manifest.get("use_fusion")),
+                "route": manifest.get("route"),
+                "frames": manifest.get("frames"),
+                "cep90_m": manifest.get("cep90_m"),
+                "n_routes": len(routes),
+                "routes": [
+                    {
+                        "route": r.get("route"),
+                        "jsonl": r.get("jsonl"),
+                        "frames": r.get("frames"),
+                        "cep90_m": (r.get("metrics") or {}).get("cep90_m"),
+                    }
+                    for r in routes
+                ],
+            })
+    recordings.sort(key=lambda r: r.get("created_at") or 0, reverse=True)
+    return {"recordings": recordings}
+
+
+def _replay_jsonl_for(rec_dir: Path, route: str | None) -> Path | None:
+    """Pick the JSONL file inside a recording dir for the requested route."""
+    jsonls = sorted(rec_dir.glob("*.jsonl"))
+    if not jsonls:
+        return None
+    if route:
+        wanted = _slugify(route) + ".jsonl"
+        for path in jsonls:
+            if path.name == wanted:
+                return path
+    return jsonls[0]
+
+
+def replay_load_response(path: str, route: str | None = None) -> tuple[dict, int]:
+    """Return a recording's manifest + lightweight per-frame index (no images).
+
+    The frame index gives the scrubber its error curve, schedule colors and
+    seek targets without shipping every base64 frame up front; individual
+    frames (with images) are fetched on demand via /api/replay/event/{i}.
+    """
+    rec_dir = _safe_recording_dir(path)
+    if rec_dir is None:
+        return {"error": "Recording not found."}, 404
+    manifest: dict = {}
+    manifest_path = rec_dir / "manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+
+    jsonl_path = _replay_jsonl_for(rec_dir, route)
+    if jsonl_path is None:
+        return {"error": "Recording has no event data."}, 404
+
+    frames: list[dict] = []
+    first_false_lock = None
+    first_track_lost = None
+    try:
+        with jsonl_path.open("r", encoding="utf-8") as f:
+            for i, line in enumerate(f):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                err = ev.get("error_m")
+                status = str(ev.get("status", ""))
+                frames.append({
+                    "i": i,
+                    "frame_index": ev.get("frame_index"),
+                    "t_sec": ev.get("t_sec"),
+                    "error_m": err,
+                    "status": status,
+                    "schedule_reason": ev.get("schedule_reason"),
+                    "low_rate_ran": ev.get("low_rate_ran"),
+                })
+                if first_false_lock is None and err is not None and err > 200:
+                    first_false_lock = i
+                if first_track_lost is None and (
+                    "lost" in status or status.startswith("held") or status == "coast_predicted"
+                ):
+                    first_track_lost = i
+    except OSError as exc:
+        return {"error": f"Could not read recording: {exc}"}, 500
+
+    routes = manifest.get("routes") or []
+    return {
+        "path": str(rec_dir.relative_to(RECORDINGS_DIR.resolve())),
+        "route": route,
+        "jsonl": jsonl_path.name,
+        "manifest": manifest,
+        "routes": [
+            {"route": r.get("route"), "jsonl": r.get("jsonl"), "frames": r.get("frames")}
+            for r in routes
+        ],
+        "n_frames": len(frames),
+        "frames": frames,
+        "seek": {
+            "first_false_lock": first_false_lock,
+            "first_track_lost": first_track_lost,
+        },
+        "config": manifest.get("config", {}),
+        "use_fusion": bool(manifest.get("use_fusion")),
+    }, 200
+
+
+def replay_event_response(path: str, index: int, route: str | None = None) -> tuple[dict, int]:
+    """Return one full event dict (with images) from a recording's JSONL."""
+    rec_dir = _safe_recording_dir(path)
+    if rec_dir is None:
+        return {"error": "Recording not found."}, 404
+    jsonl_path = _replay_jsonl_for(rec_dir, route)
+    if jsonl_path is None:
+        return {"error": "Recording has no event data."}, 404
+    if index < 0:
+        return {"error": "Index out of range."}, 400
+    try:
+        with jsonl_path.open("r", encoding="utf-8") as f:
+            for i, line in enumerate(f):
+                if i == index:
+                    line = line.strip()
+                    if not line:
+                        return {"error": "Empty event."}, 404
+                    return {"event": json.loads(line), "index": index}, 200
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"error": f"Could not read event: {exc}"}, 500
+    return {"error": "Index out of range."}, 404
+
+
 def backend_status() -> dict:
     route_library = load_route_library()
     return {
@@ -1016,6 +1345,7 @@ def _nav_bar_html(active: str) -> str:
     links = (
         ("map", "/", "Map"),
         ("dataset", "/dataset", "Dataset"),
+        ("replay", "/replay", "Replay"),
         ("tests", "/tests", "Test Dashboard"),
         ("backend", "/backend", "Backend Monitor"),
     )
@@ -2440,6 +2770,713 @@ refreshRemoveZoomOptions();
 </html>"""
 
 
+def make_replay_html(db_path: str) -> str:
+    """Replay page: scrub recorded flights READ-ONLY (no matcher, no sim).
+
+    Loads a recording's JSONL via /api/replay/*, drives the SAME render
+    functions used live (camera + map footprints/candidates, FAISS table,
+    LightGlue verify table) over the stored event array, and adds the three
+    chosen panels: Fusion State Inspector, Schedule Timeline strip, A-B Compare.
+    """
+    defaults = _map_defaults(db_path)
+    html = REPLAY_HTML_TEMPLATE
+    return (
+        html
+        .replace("__NAV__", _nav_bar_html("replay"))
+        .replace("__CENTER_LAT__", f"{defaults['center_lat']:.8f}")
+        .replace("__CENTER_LON__", f"{defaults['center_lon']:.8f}")
+        .replace("__MIN_TILE_ZOOM__", str(defaults["min_tile_zoom"]))
+        .replace("__MAX_TILE_ZOOM__", str(defaults["max_tile_zoom"]))
+    )
+
+
+REPLAY_HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html>
+<head>
+<title>Atlas Replay</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #060a0d; color: #d7e3ea;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+  }
+  #wrap { display: grid; grid-template-columns: 340px 1fr; height: calc(100vh - 34px); min-height: 0; }
+  #side {
+    border-right: 1px solid #16303d; background: #0b1117; overflow-y: auto;
+    padding: 10px; min-height: 0;
+  }
+  #main { position: relative; min-width: 0; min-height: 0; display: grid;
+    grid-template-rows: minmax(0, 1fr) auto; }
+  #map { min-height: 0; }
+  h3 { color: #00e5ff; font-size: 14px; margin: 0 0 8px; }
+  h4 { color: #8bc34a; font-size: 12px; margin: 12px 0 4px; }
+  .rec {
+    border: 1px solid #16303d; border-radius: 5px; padding: 7px 9px; margin: 6px 0;
+    background: #0d1820; cursor: pointer;
+  }
+  .rec:hover { border-color: #00e5ff; }
+  .rec.active { border-color: #00e5ff; background: #0e2530; }
+  .rec .t { color: #cfe1e8; font-weight: bold; }
+  .rec .m { color: #8ea0aa; font-size: 11px; margin-top: 2px; }
+  .rec .cep { color: #ffd54f; }
+  button {
+    font: inherit; cursor: pointer; padding: 5px 11px; border-radius: 4px;
+    border: 1px solid #344b57; background: #0d1820; color: #d7e3ea;
+  }
+  button:hover { background: #122430; }
+  button.primary { border-color: #00bcd4; color: #001417; background: #00bcd4; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  select { font: inherit; background: #222; color: #fff; border: 1px solid #555; border-radius: 3px; padding: 3px 6px; }
+  .metric { color: #8ea0aa; margin: 3px 0; }
+  .metric b { color: #fff; }
+  .panelbox { border: 1px solid #16303d; border-radius: 5px; padding: 8px 10px; margin: 8px 0; background: #0b1117; }
+  .panelbox.fusion { border-color: #00e5ff; }
+  .panelbox.compare { border-color: #ff52aa; }
+  #transport {
+    border-top: 1px solid #16303d; background: #0b141b; padding: 8px 10px;
+  }
+  #transport .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+  #frame-label { color: #00e5ff; margin-left: auto; }
+  #schedule-strip { width: 100%; height: 14px; display: block; background: #10141c; border-radius: 3px; }
+  #replay-error-canvas { width: 100%; height: 90px; display: block; background: #10141c; border-radius: 3px; margin-top: 3px; }
+  #scrubber { width: 100%; margin: 6px 0 0; }
+  .overlay-panel {
+    position: absolute; z-index: 600; background: rgba(5,8,11,0.92);
+    border: 1px solid #16303d; border-radius: 6px; padding: 8px 10px; font-size: 12px;
+    max-width: 280px;
+  }
+  #camera-panel { left: 10px; top: 10px; width: 250px; border-color: #00bcd4; }
+  #camera-frame { display: block; width: 224px; height: 224px; object-fit: contain;
+    background: #111; border: 1px solid #444; margin: 0 auto; }
+  #camera-wrap { position: relative; width: 224px; height: 224px; margin: 0 auto;
+    transform: rotate(-90deg); transform-origin: center center; }
+  #camera-empty { color: #777; text-align: center; padding: 72px 0; border: 1px solid #333; }
+  #faiss-panel { right: 10px; top: 10px; width: 270px; border-color: #ffd54f; }
+  #faiss-panel h3 { color: #ffd54f; }
+  #lightglue-panel { right: 10px; top: 270px; width: 300px; border-color: #8bc34a; }
+  #lightglue-panel h3 { color: #8bc34a; }
+  #match-viz { display: block; width: 100%; margin-top: 6px; border: 1px solid #444; border-radius: 4px; background: #111; }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 11px; }
+  th, td { text-align: right; border-bottom: 1px solid #333; padding: 2px 2px; }
+  th:first-child, td:first-child { text-align: left; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 9px; font-size: 11px; border: 1px solid #2a3a44; }
+  .pill.fused { color: #00e5ff; border-color: #00e5ff; }
+  .pill.coast { color: #ffd54f; border-color: #ffd54f; }
+  .pill.seeded { color: #ce93d8; border-color: #ce93d8; }
+  .muted { color: #7a8699; }
+</style>
+</head>
+<body>
+__NAV__
+<div id="wrap">
+  <div id="side">
+    <h3>Recordings</h3>
+    <button onclick="loadList()">Refresh</button>
+    <div id="rec-list"><div class="muted">loading…</div></div>
+
+    <div class="panelbox" id="loaded-box" style="display:none;">
+      <h4>Loaded</h4>
+      <div class="metric">Route: <b id="ld-route">-</b></div>
+      <div class="metric">Frames: <b id="ld-frames">-</b></div>
+      <div class="metric">Matcher: <b id="ld-matcher">-</b></div>
+      <div class="metric">Dataset: <b id="ld-dataset">-</b></div>
+      <div class="row" id="ld-route-select-row" style="margin-top:5px;display:none;">
+        <label class="muted">Route&nbsp;</label>
+        <select id="ld-route-select" onchange="onRouteChange()"></select>
+      </div>
+    </div>
+
+    <div class="panelbox fusion" id="fusion-panel" style="display:none;">
+      <h4 style="color:#00e5ff;">Fusion State Inspector</h4>
+      <div class="metric">Fused lat/lon: <b id="fi-latlon">-</b></div>
+      <div class="metric">sigma N / E: <b id="fi-sigma">-</b></div>
+      <div class="metric">Last correction: <b id="fi-corr">-</b></div>
+      <div class="metric">Source: <b id="fi-source">-</b></div>
+    </div>
+
+    <div class="panelbox compare">
+      <h4 style="color:#ff52aa;">A-B Compare</h4>
+      <div class="metric muted">Overlay a second recording's error curve.</div>
+      <div class="metric"><select id="cmp-select"></select></div>
+      <button onclick="loadCompare()">Load B</button>
+      <button onclick="clearCompare()">Clear</button>
+      <div class="metric" style="margin-top:6px;">A CEP90: <b id="cmp-a-cep">-</b> <span style="color:#00e5ff;">&#9632;</span></div>
+      <div class="metric">B CEP90: <b id="cmp-b-cep">-</b> <span style="color:#ff52aa;">&#9632;</span></div>
+    </div>
+  </div>
+
+  <div id="main">
+    <div id="map"></div>
+
+    <div class="overlay-panel" id="camera-panel">
+      <h3>Camera Frame</h3>
+      <div id="camera-wrap" style="display:none;">
+        <img id="camera-frame" alt="">
+      </div>
+      <div id="camera-empty">no frame loaded</div>
+    </div>
+
+    <div class="overlay-panel" id="faiss-panel">
+      <h3>FAISS Retrieval</h3>
+      <div id="faiss-results"><div class="muted">no flight data</div></div>
+    </div>
+
+    <div class="overlay-panel" id="lightglue-panel">
+      <h3>LightGlue Matches</h3>
+      <div class="metric">Status: <b id="lightglue-status">off</b></div>
+      <div class="metric">Matches / inliers: <b id="lightglue-mi">-</b></div>
+      <div class="metric">Score: <b id="lightglue-score">-</b></div>
+      <div id="lightglue-verify"></div>
+      <div id="match-wrap" style="display:none;"><img id="match-viz" alt=""></div>
+    </div>
+
+    <div id="transport">
+      <div class="controls">
+        <button id="btn-first" onclick="seekTo(0)">|&#9664;</button>
+        <button id="btn-back" onclick="step(-1)">&#9664; Step</button>
+        <button id="btn-play" class="primary" onclick="togglePlay()">Play</button>
+        <button id="btn-fwd" onclick="step(1)">Step &#9654;</button>
+        <button id="btn-last" onclick="seekTo(nFrames-1)">&#9654;|</button>
+        <label class="muted">Speed</label>
+        <select id="speed-select">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+          <option value="4">4x</option>
+        </select>
+        <label class="muted"><input type="checkbox" id="loop-segment"> Loop segment</label>
+        <button id="btn-seek-fl" onclick="seekSpecial('first_false_lock')" title="first false-lock >200m">&#9888; false-lock</button>
+        <button id="btn-seek-tl" onclick="seekSpecial('first_track_lost')" title="first track lost / held">&#9888; track-lost</button>
+        <span id="status-pill"></span>
+        <span id="frame-label">no recording loaded</span>
+      </div>
+      <div class="muted" style="font-size:11px;">Schedule timeline (color = schedule_reason)</div>
+      <canvas id="schedule-strip" height="14"></canvas>
+      <canvas id="replay-error-canvas" height="90"></canvas>
+      <input type="range" id="scrubber" min="0" max="0" value="0" step="1"
+        oninput="onScrub(this.value)">
+    </div>
+  </div>
+</div>
+
+<script>
+var map = L.map('map').setView([__CENTER_LAT__, __CENTER_LON__], 14);
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  { maxZoom: 19, attribution: 'Tiles &copy; Esri' }).addTo(map);
+var customTiles = L.tileLayer('/tiles/{z}/{x}/{y}.png', {
+  maxZoom: 19, minZoom: __MIN_TILE_ZOOM__, maxNativeZoom: __MAX_TILE_ZOOM__,
+  tms: false, opacity: 0.95, attribution: 'VNS Tiles'
+}).addTo(map);
+customTiles.bringToFront();
+
+// ---- Replay state ----
+var loadedPath = null;        // recording dir (relative)
+var loadedRoute = null;       // route name for multi-route recordings
+var frameIndex = [];          // lightweight per-frame {i,error_m,status,schedule_reason,...}
+var nFrames = 0;
+var curIndex = 0;
+var playing = false;
+var playTimer = null;
+var seekTargets = {};
+var useFusion = false;
+var eventCache = {};          // index -> full event dict (lazy)
+var compareSeries = null;     // [{i,error_m}] from a second recording
+var listCache = [];
+
+// ---- Live render layers (read-only) ----
+var trueMarker = null, estimatedMarker = null;
+var footprintLayer = null, estimatedFootprintLayer = null, compareAreaLayer = null;
+var errorLine = null;
+var candidateLayer = L.layerGroup().addTo(map);
+
+function fmtMeters(v) {
+  if (v === null || v === undefined || !isFinite(v)) return '-';
+  if (v >= 1000) return (v / 1000).toFixed(2) + ' km';
+  return v.toFixed(1) + ' m';
+}
+function coord(p) { return p ? (p.lat.toFixed(6) + ', ' + p.lon.toFixed(6)) : '-'; }
+function cropSizeText(d) {
+  if (!d || !d.mosaic_crop_size || d.mosaic_crop_size.length < 2) return '-';
+  return Math.round(d.mosaic_crop_size[0]) + ' x ' + Math.round(d.mosaic_crop_size[1]) + ' px';
+}
+function markerIcon(color) {
+  return L.divIcon({ className: '',
+    html: '<div style="width:14px;height:14px;border-radius:50%;background:' + color +
+      ';border:2px solid #111;box-shadow:0 0 0 2px rgba(255,255,255,0.75);"></div>',
+    iconSize: [18, 18], iconAnchor: [9, 9] });
+}
+function tileBounds(lat, lon, z) {
+  var n = Math.pow(2, z);
+  var xt = Math.floor((lon + 180) / 360 * n);
+  var latRad = lat * Math.PI / 180;
+  var yt = Math.floor((1 - Math.asinh(Math.tan(latRad)) / Math.PI) / 2 * n);
+  function lonAt(x) { return x / n * 360 - 180; }
+  function latAt(y) { return Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI; }
+  return { north: latAt(yt), south: latAt(yt + 1), west: lonAt(xt), east: lonAt(xt + 1) };
+}
+function haversineM(lat1, lon1, lat2, lon2) {
+  var R = 6371000, d = Math.PI / 180;
+  var dLat = (lat2 - lat1) * d, dLon = (lon2 - lon1) * d;
+  var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(lat1 * d) * Math.cos(lat2 * d) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+function selectedCandidateIndex(ev) {
+  var est = ev.estimated_position, cands = ev.candidates || [];
+  if (!est || !cands.length) return -1;
+  var best = -1, bestD = Infinity;
+  cands.forEach(function(c, i) {
+    var dd = haversineM(est.lat, est.lon, c.lat, c.lon);
+    if (dd < bestD) { bestD = dd; best = i; }
+  });
+  return best;
+}
+
+// SAME FAISS panel render as the live Map page (read-only on a loaded event).
+function renderFaissPanel(ev) {
+  var el = document.getElementById('faiss-results');
+  if (!el) return;
+  var cands = ev.candidates || [];
+  if (!cands.length) { el.innerHTML = '<div class="muted">no candidates</div>'; return; }
+  var truth = ev.true_position;
+  var selIdx = selectedCandidateIndex(ev);
+  var minErr = Infinity, minIdx = -1;
+  var errs = cands.map(function(c, i) {
+    if (!truth) return null;
+    var e = haversineM(truth.lat, truth.lon, c.lat, c.lon);
+    if (e < minErr) { minErr = e; minIdx = i; }
+    return e;
+  });
+  var html = '<div class="muted" style="margin-bottom:4px;">top-' + cands.length +
+    ' @ z' + (ev.zoom == null ? '?' : ev.zoom) + '  (green = selected, &#10003; = closest)</div>';
+  html += '<table><thead><tr><th>rk</th><th>tile</th><th>dist</th><th>score</th><th>err</th></tr></thead><tbody>';
+  cands.forEach(function(c, i) {
+    var rowStyle = (i === selIdx) ? ' style="color:#00e676;font-weight:600;"' : '';
+    html += '<tr' + rowStyle + '><td>' + c.rank + ((i === minIdx) ? ' &#10003;' : '') + '</td>' +
+      '<td>' + (c.tile_id == null ? '-' : c.tile_id) + '</td>' +
+      '<td>' + (c.distance == null ? '-' : Number(c.distance).toFixed(4)) + '</td>' +
+      '<td>' + (c.score == null ? '-' : Number(c.score).toFixed(3)) + '</td>' +
+      '<td>' + (errs[i] == null ? '-' : errs[i].toFixed(0)) + '</td></tr>';
+  });
+  html += '</tbody></table>';
+  el.innerHTML = html;
+}
+
+// SAME LightGlue verify table render as the live Map page.
+function renderVerifyTable(debug) {
+  var el = document.getElementById('lightglue-verify');
+  if (!el) return;
+  var v = debug && debug.verify;
+  var checks = v && v.checks;
+  if (!checks || !checks.length) { el.innerHTML = ''; return; }
+  var html = '<div class="muted" style="margin-top:6px;">verify: ' +
+    (v.accepted || 0) + '/' + (v.checked || checks.length) + ' accepted</div>';
+  html += '<table><thead><tr><th>rk</th><th>tile</th><th>inl</th><th>score</th><th>status</th></tr></thead><tbody>';
+  checks.forEach(function(c) {
+    var ok = c.accepted, col = ok ? '#00e676' : '#ff7043';
+    var reason = (c.reason === 'weak_geometry') ? 'weak' : (c.reason === 'no_match' ? 'no match' : c.reason);
+    html += '<tr style="color:' + col + ';"><td>' + c.rank + '</td>' +
+      '<td>' + (c.source_id == null ? '-' : c.source_id) + '</td>' +
+      '<td>' + c.n_inliers + '</td><td>' + Number(c.score).toFixed(3) + '</td>' +
+      '<td>' + (ok ? '&#10003;' : '&#10007; ' + reason) + '</td></tr>';
+  });
+  html += '</tbody></table>';
+  el.innerHTML = html;
+}
+
+function showMatchViz(debug) {
+  var wrap = document.getElementById('match-wrap'), img = document.getElementById('match-viz');
+  if (!debug || !debug.match_viz_b64) { wrap.style.display = 'none'; return; }
+  img.src = 'data:image/' + (debug.match_viz_format || 'jpeg') + ';base64,' + debug.match_viz_b64;
+  wrap.style.display = 'block';
+}
+
+// SAME event render as the live Map page (markers, footprints, candidates,
+// camera frame, FAISS + LightGlue panels) — operating on a loaded event.
+function drawFlightEvent(ev) {
+  if (ev.footprint && ev.footprint.length) {
+    var footprint = ev.footprint.map(function(p) { return [p.lat, p.lon]; });
+    if (footprintLayer) map.removeLayer(footprintLayer);
+    footprintLayer = L.polygon(footprint, { color: '#00e5ff', weight: 2, fillColor: '#00e5ff', fillOpacity: 0.12 })
+      .addTo(map).bindTooltip('camera footprint');
+  }
+  var debug = ev.matcher_debug || {};
+  var bounds = debug.mosaic_crop_bounds;
+  if (bounds && bounds.polygon && bounds.polygon.length) {
+    var comparePoly = bounds.polygon.map(function(p) { return [p.lat, p.lon]; });
+    if (compareAreaLayer) map.removeLayer(compareAreaLayer);
+    compareAreaLayer = L.polygon(comparePoly, { color: '#ffd54f', weight: 2, fillColor: '#ffd54f', fillOpacity: 0.14 })
+      .addTo(map).bindTooltip('search/compare area ' + cropSizeText(debug));
+    if (footprintLayer) footprintLayer.bringToFront();
+  }
+  if (ev.true_position) {
+    var t = [ev.true_position.lat, ev.true_position.lon];
+    if (!trueMarker) trueMarker = L.marker(t, { icon: markerIcon('#00e676') }).addTo(map).bindTooltip('truth');
+    else trueMarker.setLatLng(t);
+  }
+  if (ev.estimated_position) {
+    var e = [ev.estimated_position.lat, ev.estimated_position.lon];
+    if (!estimatedMarker) estimatedMarker = L.marker(e, { icon: markerIcon('#ff5252') }).addTo(map).bindTooltip('VBN');
+    else estimatedMarker.setLatLng(e);
+    if (ev.true_position) {
+      if (errorLine) map.removeLayer(errorLine);
+      errorLine = L.polyline([[ev.true_position.lat, ev.true_position.lon], e],
+        { color: '#ff5252', weight: 2, dashArray: '5,5' }).addTo(map);
+    }
+  } else if (estimatedMarker) {
+    map.removeLayer(estimatedMarker); estimatedMarker = null;
+    if (errorLine) { map.removeLayer(errorLine); errorLine = null; }
+  }
+  if (ev.estimated_footprint && ev.estimated_footprint.length) {
+    var ef = ev.estimated_footprint.map(function(p) { return [p.lat, p.lon]; });
+    if (estimatedFootprintLayer) map.removeLayer(estimatedFootprintLayer);
+    estimatedFootprintLayer = L.polygon(ef, { color: '#ff52aa', weight: 2, fillColor: '#ff52aa', fillOpacity: 0.12 })
+      .addTo(map).bindTooltip('matched camera footprint');
+  } else if (estimatedFootprintLayer) {
+    map.removeLayer(estimatedFootprintLayer); estimatedFootprintLayer = null;
+  }
+  candidateLayer.clearLayers();
+  var candZoom = ev.zoom, selIdx = selectedCandidateIndex(ev);
+  (ev.candidates || []).slice(0, 5).forEach(function(c, i) {
+    var isBest = (i === selIdx), col = isBest ? '#00e676' : '#c9a227';
+    var tip = (isBest ? 'SELECTED · ' : '') + 'rank ' + c.rank +
+      ' | score ' + (c.score == null ? '-' : c.score.toFixed(3)) +
+      (c.tile_id == null ? '' : ' | tile ' + c.tile_id);
+    if (candZoom != null) {
+      var b = tileBounds(c.lat, c.lon, candZoom);
+      L.rectangle([[b.south, b.west], [b.north, b.east]],
+        { color: col, weight: isBest ? 2 : 1, fillColor: col, fillOpacity: isBest ? 0.20 : 0.07 })
+        .addTo(candidateLayer).bindTooltip(tip);
+    }
+    L.circleMarker([c.lat, c.lon], { radius: 3, color: col, fillColor: col, fillOpacity: 0.9, weight: 1 })
+      .addTo(candidateLayer).bindTooltip(tip);
+  });
+
+  // Camera frame.
+  if (ev.camera_frame_b64) {
+    var fmt = (ev.camera_frame_format || 'JPEG').toLowerCase();
+    document.getElementById('camera-frame').src = 'data:image/' + fmt + ';base64,' + ev.camera_frame_b64;
+    document.getElementById('camera-wrap').style.display = 'block';
+    document.getElementById('camera-empty').style.display = 'none';
+  } else {
+    document.getElementById('camera-wrap').style.display = 'none';
+    document.getElementById('camera-empty').style.display = 'block';
+  }
+
+  // LightGlue panel.
+  if (ev.matcher_debug) {
+    document.getElementById('lightglue-status').textContent = 'on';
+    document.getElementById('lightglue-mi').textContent =
+      (debug.n_matches == null ? '-' : debug.n_matches) + ' / ' + (debug.n_inliers == null ? '-' : debug.n_inliers);
+    document.getElementById('lightglue-score').textContent =
+      (debug.score == null) ? '-' : Number(debug.score).toFixed(3);
+  } else {
+    document.getElementById('lightglue-status').textContent = 'matcher is ' + (ev.matcher || '-');
+    document.getElementById('lightglue-mi').textContent = '-';
+    document.getElementById('lightglue-score').textContent = '-';
+  }
+  renderFaissPanel(ev);
+  renderVerifyTable(ev.matcher_debug);
+  showMatchViz(ev.matcher_debug);
+  renderFusionInspector(ev);
+}
+
+// ---- Panel (a): Fusion State Inspector ----
+function fusionSource(ev) {
+  if (ev.status === 'seeded') return 'seeded';
+  if (ev.low_rate_ran === false || ev.status === 'coast_predicted') return 'coast';
+  return 'low_rate';
+}
+function renderFusionInspector(ev) {
+  var panel = document.getElementById('fusion-panel');
+  if (!useFusion) { panel.style.display = 'none'; return; }
+  panel.style.display = 'block';
+  var est = ev.estimated_position;
+  document.getElementById('fi-latlon').textContent = coord(est);
+  // Recorded events carry a single 1-sigma uncertainty_m (isotropic); show it
+  // for both N/E since per-axis sigma is not separately serialized.
+  var s = (ev.uncertainty_m == null) ? '-' : fmtMeters(ev.uncertainty_m);
+  document.getElementById('fi-sigma').textContent = s + ' / ' + s;
+  var src = fusionSource(ev);
+  // Last correction = most recent frame at/under cur where low_rate actually ran.
+  var lastCorr = '-';
+  for (var k = curIndex; k >= 0; k--) {
+    var f = frameIndex[k];
+    if (f && f.low_rate_ran !== false && String(f.status) !== 'coast_predicted' && String(f.status) !== 'seeded') {
+      lastCorr = '#' + ((f.frame_index == null ? f.i : f.frame_index) + 1); break;
+    }
+  }
+  document.getElementById('fi-corr').textContent = lastCorr;
+  var srcEl = document.getElementById('fi-source');
+  srcEl.innerHTML = '<span class="pill ' + (src === 'low_rate' ? 'fused' : src) + '">' + src + '</span>';
+}
+
+// ---- Panel (b): Schedule Timeline strip ----
+var SCHED_COLORS = {
+  every_frame: '#3a4a55', periodic: '#00bcd4', start: '#8bc34a',
+  track_lost: '#ff7043', uncertainty: '#ce93d8', coast: '#ffd54f', seeded: '#9c27b0'
+};
+function schedColor(f) {
+  if (f.low_rate_ran === false || String(f.status) === 'coast_predicted') return SCHED_COLORS.coast;
+  var r = f.schedule_reason || 'every_frame';
+  return SCHED_COLORS[r] || '#3a4a55';
+}
+function drawScheduleStrip() {
+  var c = document.getElementById('schedule-strip');
+  c.width = c.clientWidth || 600;
+  var ctx = c.getContext('2d'), W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+  if (!nFrames) return;
+  var bw = W / nFrames;
+  frameIndex.forEach(function(f, i) {
+    ctx.fillStyle = schedColor(f);
+    ctx.fillRect(i * bw, 0, Math.max(1, bw), H);
+  });
+  // current-frame cursor
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(curIndex * bw, 0, Math.max(1, bw), H);
+}
+
+// ---- Error curve (annotates the scrubber) + A-B overlay ----
+function drawErrorCurve() {
+  var c = document.getElementById('replay-error-canvas');
+  c.width = c.clientWidth || 600;
+  var ctx = c.getContext('2d'), W = c.width, H = c.height;
+  var padL = 30, padB = 4, padT = 4, padR = 4;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#10141c'; ctx.fillRect(0, 0, W, H);
+  if (!nFrames) return;
+  var maxE = 1;
+  frameIndex.forEach(function(f) { if (f.error_m != null && f.error_m > maxE) maxE = f.error_m; });
+  if (compareSeries) compareSeries.forEach(function(f) { if (f.error_m != null && f.error_m > maxE) maxE = f.error_m; });
+  var pw = W - padL - padR, ph = H - padT - padB;
+  ctx.strokeStyle = '#33405a'; ctx.beginPath();
+  ctx.moveTo(padL, padT); ctx.lineTo(padL, H - padB); ctx.lineTo(W - padR, H - padB); ctx.stroke();
+  ctx.fillStyle = '#7a8aa5'; ctx.font = '9px monospace';
+  ctx.fillText(maxE.toFixed(0) + 'm', 2, padT + 8);
+
+  function plot(series, color, n) {
+    ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.beginPath();
+    var started = false;
+    series.forEach(function(f) {
+      if (f.error_m == null) return;
+      var x = padL + (n <= 1 ? 0 : (f.i / (n - 1)) * pw);
+      var y = (H - padB) - (f.error_m / maxE) * ph;
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+  if (compareSeries) plot(compareSeries, '#ff52aa', compareSeries.length);
+  plot(frameIndex, '#00e5ff', nFrames);
+
+  // current-frame cursor
+  var cx = padL + (nFrames <= 1 ? 0 : (curIndex / (nFrames - 1)) * pw);
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 1; ctx.beginPath();
+  ctx.moveTo(cx, padT); ctx.lineTo(cx, H - padB); ctx.stroke();
+}
+
+// ---- Recording list ----
+function loadList() {
+  fetch('/api/replay/list').then(function(r) { return r.json(); }).then(function(d) {
+    listCache = d.recordings || [];
+    var el = document.getElementById('rec-list');
+    if (!listCache.length) { el.innerHTML = '<div class="muted">no recordings yet</div>'; }
+    else {
+      el.innerHTML = listCache.map(function(r, i) {
+        return '<div class="rec" data-path="' + encodeURIComponent(r.path) + '" onclick="loadRecording(' + i + ')">' +
+          '<div class="t">' + (r.created_iso || r.path) + (r.n_routes > 1 ? ' (' + r.n_routes + ' routes)' : '') + '</div>' +
+          '<div class="m">' + (r.route || '-') + ' &middot; ' + (r.matcher || '-') +
+          ' &middot; ' + (r.frames == null ? '-' : r.frames) + ' fr &middot; ' +
+          '<span class="cep">CEP90 ' + (r.cep90_m == null ? '-' : Number(r.cep90_m).toFixed(1) + 'm') + '</span>' +
+          (r.use_fusion ? ' &middot; fused' : '') + '</div></div>';
+      }).join('');
+    }
+    // Populate the A-B compare selector.
+    var sel = document.getElementById('cmp-select');
+    sel.innerHTML = listCache.map(function(r) {
+      return '<option value="' + encodeURIComponent(r.path) + '">' + (r.created_iso || r.path) +
+        ' · ' + (r.route || '-') + '</option>';
+    }).join('') || '<option value="">none</option>';
+  }).catch(function(e) {
+    document.getElementById('rec-list').innerHTML = '<div class="muted">error: ' + e + '</div>';
+  });
+}
+
+function loadRecording(listIdx, route) {
+  var rec = listCache[listIdx];
+  if (!rec) return;
+  loadedPath = rec.path;
+  document.querySelectorAll('.rec').forEach(function(n, i) {
+    n.classList.toggle('active', i === listIdx);
+  });
+  var q = '/api/replay/load?path=' + encodeURIComponent(rec.path);
+  if (route) q += '&route=' + encodeURIComponent(route);
+  fetch(q).then(function(r) { return r.json(); }).then(function(d) {
+    if (d.error) { alert(d.error); return; }
+    applyLoaded(d, rec);
+  });
+}
+
+function applyLoaded(d, rec) {
+  loadedRoute = d.route || null;
+  frameIndex = d.frames || [];
+  nFrames = d.n_frames || frameIndex.length;
+  seekTargets = d.seek || {};
+  useFusion = !!d.use_fusion;
+  eventCache = {};
+  curIndex = 0;
+  stopPlay();
+
+  document.getElementById('loaded-box').style.display = 'block';
+  document.getElementById('ld-route').textContent = d.route || (rec ? rec.route : '-') || '-';
+  document.getElementById('ld-frames').textContent = nFrames;
+  document.getElementById('ld-matcher').textContent = (d.config && d.config.matcher) || (rec ? rec.matcher : '-') || '-';
+  document.getElementById('ld-dataset').textContent = (d.config && d.config.config) || (rec ? rec.dataset : '-') || '-';
+
+  // Multi-route selector.
+  var rowsel = document.getElementById('ld-route-select-row');
+  var rsel = document.getElementById('ld-route-select');
+  if ((d.routes || []).length > 1) {
+    rowsel.style.display = 'block';
+    rsel.innerHTML = d.routes.map(function(r) {
+      return '<option value="' + (r.route || '') + '"' + (r.route === d.route ? ' selected' : '') + '>' +
+        (r.route || '-') + ' (' + (r.frames == null ? '-' : r.frames) + ' fr)</option>';
+    }).join('');
+  } else {
+    rowsel.style.display = 'none';
+  }
+
+  document.getElementById('cmp-a-cep').textContent = (rec && rec.cep90_m != null) ? Number(rec.cep90_m).toFixed(1) + 'm' : '-';
+
+  var sc = document.getElementById('scrubber');
+  sc.max = Math.max(0, nFrames - 1);
+  sc.value = 0;
+  document.getElementById('btn-seek-fl').disabled = (seekTargets.first_false_lock == null);
+  document.getElementById('btn-seek-tl').disabled = (seekTargets.first_track_lost == null);
+  drawScheduleStrip();
+  drawErrorCurve();
+  if (nFrames > 0) showFrame(0);
+  else document.getElementById('frame-label').textContent = 'recording has no frames';
+}
+
+function onRouteChange() {
+  // Reload the same recording with a different route (multi-route recordings).
+  var route = document.getElementById('ld-route-select').value;
+  var idx = listCache.findIndex(function(r) { return r.path === loadedPath; });
+  if (idx >= 0) loadRecording(idx, route);
+}
+
+// ---- Frame display ----
+function showFrame(i) {
+  if (!nFrames) return;
+  i = Math.max(0, Math.min(i, nFrames - 1));
+  curIndex = i;
+  document.getElementById('scrubber').value = i;
+  var meta = frameIndex[i] || {};
+  var fnum = (meta.frame_index == null ? i : meta.frame_index) + 1;
+  document.getElementById('frame-label').textContent =
+    '#' + fnum + ' / ' + nFrames + (meta.t_sec == null ? '' : ' @ ' + Number(meta.t_sec).toFixed(1) + 's') +
+    ' · err ' + fmtMeters(meta.error_m);
+  var pillEl = document.getElementById('status-pill');
+  pillEl.innerHTML = '<span class="pill ' +
+    ((meta.low_rate_ran === false || meta.status === 'coast_predicted') ? 'coast' :
+      (meta.status === 'seeded' ? 'seeded' : 'fused')) + '">' + (meta.status || '-') + '</span>';
+  drawScheduleStrip();
+  drawErrorCurve();
+
+  // Lazy-fetch the full event (with images) and render via the shared functions.
+  if (eventCache[i]) {
+    drawFlightEvent(eventCache[i]);
+    return;
+  }
+  var q = '/api/replay/event/' + i + '?path=' + encodeURIComponent(loadedPath);
+  if (loadedRoute) q += '&route=' + encodeURIComponent(loadedRoute);
+  fetch(q).then(function(r) { return r.json(); }).then(function(d) {
+    if (d.error || !d.event) return;
+    eventCache[i] = d.event;
+    if (curIndex === i) drawFlightEvent(d.event);
+  });
+}
+
+function onScrub(v) { stopPlay(); showFrame(Number(v)); }
+function seekTo(i) { stopPlay(); showFrame(i); }
+function step(delta) { stopPlay(); showFrame(curIndex + delta); }
+function seekSpecial(key) {
+  var t = seekTargets[key];
+  if (t == null) { alert('No ' + key.replace(/_/g, ' ') + ' in this recording.'); return; }
+  seekTo(t);
+}
+
+function togglePlay() { if (playing) stopPlay(); else startPlay(); }
+function startPlay() {
+  if (!nFrames) return;
+  playing = true;
+  document.getElementById('btn-play').textContent = 'Pause';
+  tickPlay();
+}
+function stopPlay() {
+  playing = false;
+  if (playTimer) { clearTimeout(playTimer); playTimer = null; }
+  var b = document.getElementById('btn-play'); if (b) b.textContent = 'Play';
+}
+function tickPlay() {
+  if (!playing) return;
+  var loopSeg = document.getElementById('loop-segment').checked;
+  if (curIndex >= nFrames - 1) {
+    if (loopSeg) { showFrame(0); }
+    else { stopPlay(); return; }
+  } else {
+    showFrame(curIndex + 1);
+  }
+  var speed = Number(document.getElementById('speed-select').value) || 1;
+  // Base cadence ~ recorded dt between frames, fallback 200ms; divided by speed.
+  var dtMs = 250;
+  var a = frameIndex[curIndex], b = frameIndex[curIndex + 1];
+  if (a && b && a.t_sec != null && b.t_sec != null) dtMs = Math.max(40, (b.t_sec - a.t_sec) * 1000);
+  playTimer = setTimeout(tickPlay, dtMs / speed);
+}
+
+// ---- A-B Compare ----
+function loadCompare() {
+  var path = decodeURIComponent(document.getElementById('cmp-select').value || '');
+  if (!path) return;
+  var rec = listCache.find(function(r) { return r.path === path; });
+  fetch('/api/replay/load?path=' + encodeURIComponent(path)).then(function(r) { return r.json(); })
+    .then(function(d) {
+      if (d.error) { alert(d.error); return; }
+      compareSeries = (d.frames || []).map(function(f) { return { i: f.i, error_m: f.error_m }; });
+      document.getElementById('cmp-b-cep').textContent =
+        (rec && rec.cep90_m != null) ? Number(rec.cep90_m).toFixed(1) + 'm' : '-';
+      drawErrorCurve();
+    });
+}
+function clearCompare() {
+  compareSeries = null;
+  document.getElementById('cmp-b-cep').textContent = '-';
+  drawErrorCurve();
+}
+
+document.addEventListener('keydown', function(e) {
+  var tag = (e.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+  if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+  else if (e.code === 'ArrowRight') { e.preventDefault(); step(1); }
+  else if (e.code === 'ArrowLeft') { e.preventDefault(); step(-1); }
+});
+
+window.addEventListener('resize', function() { drawScheduleStrip(); drawErrorCurve(); });
+loadList();
+setTimeout(function() { map.invalidateSize(); drawScheduleStrip(); drawErrorCurve(); }, 150);
+</script>
+</body>
+</html>"""
+
+
 def make_html(db_path: str) -> str:
     by_zoom = get_tile_bounds(db_path)
 
@@ -2648,6 +3685,7 @@ def make_html(db_path: str) -> str:
     <button class="mini-btn" onclick="deleteSelectedRoute()">Delete</button>
   </div>
   <div id="route-save-status"></div>
+  <div class="row"><label title="Record every frame to a JSONL under Atlas/recordings/ for the Replay page.">Record</label><input id="flight-record" type="checkbox" checked></div>
 
   <details class="section" id="lowfreq-section" open>
     <summary>Low-Frequency Localization</summary>
@@ -2722,6 +3760,7 @@ def make_html(db_path: str) -> str:
   <button class="btn quiet" id="flight-pause-btn" onclick="togglePauseTestFlight()" disabled>Pause</button>
   <button class="btn danger" onclick="stopTestFlight()">Stop</button>
   <button class="btn quiet" onclick="clearRoute()">Clear</button>
+  <button class="btn quiet" onclick="startRecordAllRoutes()" title="Run every saved route sequentially with this config, one recording each.">Record all routes</button>
 
   <div class="live-metrics" style="margin-top:9px;">
     <div class="live-head">Live Metrics</div>
@@ -3050,18 +4089,10 @@ function clearFlightOverlay() {{
   resetFlightStats();
 }}
 
-function startTestFlight() {{
-  updateRoutePoints();
-  if (routePoints.length < 2) {{
-    alert('Draw a route polyline with at least two points.');
-    return;
-  }}
-
-  clearFlightOverlay();
+function buildFlightPayload() {{
   var uncertRaw = document.getElementById('flight-low-rate-uncert').value;
   var payload = {{
     config: document.getElementById('flight-config').value,
-    route: routePoints,
     matcher: document.getElementById('flight-matcher').value,
     tile_zoom: document.getElementById('flight-tile-zoom').value
       ? Number(document.getElementById('flight-tile-zoom').value)
@@ -3082,13 +4113,17 @@ function startTestFlight() {{
     low_rate_every_n: Math.max(1, Number(document.getElementById('flight-low-rate-n').value) || 1),
     fusion_gate_k: Number(document.getElementById('flight-fusion-gate-k').value),
     low_rate_run_on_loss: document.getElementById('flight-low-rate-on-loss').checked,
+    record: document.getElementById('flight-record').checked,
     include_frames: true,
     no_gate: true
   }};
   if (uncertRaw !== '' && !isNaN(Number(uncertRaw))) {{
     payload.low_rate_uncertainty_m = Number(uncertRaw);
   }}
+  return payload;
+}}
 
+function postFlightStart(payload) {{
   fetch('/api/test-flight/start', {{
     method: 'POST',
     headers: {{ 'Content-Type': 'application/json' }},
@@ -3110,6 +4145,36 @@ function startTestFlight() {{
       document.getElementById('flight-status').textContent = 'error';
       alert('Start failed: ' + err);
     }});
+}}
+
+function startTestFlight() {{
+  updateRoutePoints();
+  if (routePoints.length < 2) {{
+    alert('Draw a route polyline with at least two points.');
+    return;
+  }}
+  clearFlightOverlay();
+  var payload = buildFlightPayload();
+  payload.route = routePoints;
+  payload.route_name = document.getElementById('route-select').value || 'route';
+  postFlightStart(payload);
+}}
+
+// "Record all routes": loop every saved route sequentially with this config.
+// The Atlas backend runs them one after another (the runner is single-route),
+// writing one JSONL per route under a single recording manifest.
+function startRecordAllRoutes() {{
+  if (!savedRoutes.length) {{
+    alert('No saved routes to record.');
+    return;
+  }}
+  if (!confirm('Run all ' + savedRoutes.length + ' saved routes sequentially with the current config?')) return;
+  clearFlightOverlay();
+  var payload = buildFlightPayload();
+  payload.record = true;  // recording is the point of this button
+  payload.record_all_routes = true;
+  document.getElementById('flight-record').checked = true;
+  postFlightStart(payload);
 }}
 
 function stopTestFlight() {{
@@ -3909,6 +4974,14 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(html.encode())
             return
 
+        if parsed.path == "/replay":
+            html = make_replay_html(self.db_path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode())
+            return
+
         # Tile image: /tiles/{z}/{x}/{y}.png
         if parsed.path.startswith("/tiles/"):
             parts = parsed.path.split("?")[0].strip("/").split("/")
@@ -3972,6 +5045,31 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/tile-zooms":
             self._json_response(tile_zooms_response())
+            return
+
+        if parsed.path == "/api/replay/list":
+            self._json_response(replay_list_response())
+            return
+
+        if parsed.path == "/api/replay/load":
+            params = parse_qs(parsed.query)
+            path = params.get("path", [""])[0]
+            route = params.get("route", [None])[0]
+            data, code = replay_load_response(path, route)
+            self._json_response(data, code)
+            return
+
+        if parsed.path.startswith("/api/replay/event/"):
+            params = parse_qs(parsed.query)
+            path = params.get("path", [""])[0]
+            route = params.get("route", [None])[0]
+            try:
+                index = int(parsed.path.rsplit("/", 1)[-1])
+            except ValueError:
+                self._json_response({"error": "Bad event index."}, 400)
+                return
+            data, code = replay_event_response(path, index, route)
+            self._json_response(data, code)
             return
 
         if parsed.path == "/tests":
