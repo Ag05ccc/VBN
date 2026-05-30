@@ -98,8 +98,10 @@ def test_uniform_row_shift_maps_to_north_delta() -> None:
 
     assert m.accepted
     metres_per_patch = 14 * 1.0
-    # +drow (texture moves down) -> camera moved up-frame -> -north.
-    assert m.delta_north_m == pytest.approx(-drow * metres_per_patch, abs=1e-6)
+    # +drow (image +row points "down" in the nadir BEV) -> camera moved toward
+    # grid-NORTH on the ground -> +north. (North-sign fix: previously asserted
+    # -drow, which encoded the verified North-axis sign inversion.)
+    assert m.delta_north_m == pytest.approx(drow * metres_per_patch, abs=1e-6)
     assert m.delta_east_m == pytest.approx(0.0, abs=1e-6)
     assert m.debug.details["patch_shift"] == (drow, 0)
 

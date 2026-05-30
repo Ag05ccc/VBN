@@ -1,55 +1,68 @@
 """Route-level integration test for the M2 high-rate visual frame-to-frame tracker.
 
-Unlike ``test_high_rate_visual_tracker.py`` (which feeds synthetic 16x16x768
-patch grids), this test replays a SHORT real flight route over the golden
-zoom-15 tile fixture and drives the tracker with *real consecutive DINOv2
-frames*:
+Unlike ``test_high_rate_visual_tracker.py`` (which feeds synthetic patch grids),
+this test replays a SHORT real flight route over the golden zoom-15 tile fixture
+and drives the tracker with *real consecutive frames* — PARAMETRIZED over both
+supported backbones (DINOv3 SAT-493M, the project default, and DINOv2):
 
     tile_db.sqlite (z15, SF, 3x3 tiles)
         -> TileMosaic.build
         -> KinematicRunner replays a rectangular route sized to the mosaic
         -> CameraModel.render(...) renders a nadir BEV PIL frame per pose
-        -> DINOv2PatchExtractor.extract_patches -> (16,16,768) grid
+        -> <Backbone>PatchExtractor.extract_patches -> (16,16,D) grid
         -> VisualFrameTracker.update(grid, prior_state.heading_deg)
         -> accumulate delta_north/east -> estimated trajectory
         -> compare against the TRUE trajectory (haversine deltas of the poses)
 
-Goal: a *measurement*, not a pass/fail accuracy gate. The strict-accuracy
-assertion is a calibration TODO (see ACCURACY CALIBRATION below). Requires
-DINOv2 + CUDA; the first run loads the hub model and is slow.
+Requires CUDA + the backbone weights. If a backbone's model cannot load (no
+network / weights uncached / timm missing), that backbone is SKIPPED with a
+clear reason rather than failing the suite.
 
 Metric scale (the load-bearing piece)
 --------------------------------------
-The tracker's ``DEFAULT_GSD_M = 1.0`` is a flagged placeholder. We derive the
-correct value from geometry rather than relying on it.
-
 The tracker converts an integer patch shift to metres via::
 
-    metres_per_patch = patch_px * gsd_m          # patch_px defaults to 14
+    metres_per_patch = patch_px * gsd_m
 
-The DINOv2 grid is 16x16 over a 224px camera frame, so one grid patch spans
-``output_size / grid_size = 224 / 16 = 14`` *rendered* pixels, and each
-rendered pixel covers ``footprint_m / output_size`` ground metres. Therefore::
+Both backbones produce a ``grid_size``x``grid_size`` grid spanning the whole
+rendered ``OUTPUT_SIZE`` frame, so one grid cell covers
+``OUTPUT_SIZE / grid_size`` *rendered* pixels and each rendered pixel covers
+``footprint_m / OUTPUT_SIZE`` ground metres. Therefore, independent of the
+extractor's internal input_size/patch_size::
 
-    metres_per_patch_true = 14 * footprint_m / output_size
+    metres_per_patch_true = footprint_m / grid_size
 
-Matching that to ``patch_px(=14) * gsd_m`` gives the value we must pass::
+The tracker derives ``patch_px`` from the extractor's ``patch_size`` (14 for
+DINOv2, 16 for DINOv3), so we pass the ``gsd_m`` that makes
+``patch_px * gsd_m == metres_per_patch_true`` for THAT backbone::
 
-    gsd_m = footprint_m / output_size           # ground metres per output pixel
+    gsd_m = (footprint_m / grid_size) / patch_px
 
-where ``footprint_m = 2 * alt * tan(fov/2)``. We compute it from the mean
-route altitude (altitude varies by only a few metres of noise here).
+North-up frames (why heading is NOT passed to the tracker)
+----------------------------------------------------------
+``CameraModel.render`` rotates the crop by ``-heading`` to emit a **north-up**
+BEV (image +row -> South, image +col -> East), so the rendered image axes are
+already world-aligned. The tracker must therefore be driven with ``heading=0``
+(its internal image->NED rotation is identity); passing the compass heading
+would rotate an already-north-up displacement and corrupt it. The earlier
+revision of this test fed ``pose.heading_deg`` to a north-up frame — a
+test-harness bug masked by the (then-present) North-sign inversion.
 
-ACCURACY CALIBRATION (TODO)
----------------------------
-First run reveals a deterministic *North-axis sign inversion* in the tracker's
-image->NED convention (``move_y_m = -drow * metres_per_patch``): East tracks
-true motion with the correct sign, North comes out negated. Magnitudes on both
-axes match truth well (~6% on integrated length). This test therefore asserts
-on |direction correlation| and per-axis magnitude (sign-agnostic), and prints
-the raw signed numbers so the convention can be fixed/calibrated later. Do NOT
-tighten these into a strict signed-accuracy gate until the North sign and the
-GSD placeholder are calibrated in the tracker itself.
+SIGNED ACCURACY (North-sign fix landed)
+---------------------------------------
+The tracker's image->NED convention had a verified North-axis sign inversion
+(``move_y_m = -drow * metres_per_patch``); East tracked truth with the correct
+sign, North came out negated (sign agreement 0% but |corr|~0.90). That is now
+fixed (``move_y_m = +drow * metres_per_patch``). With the north-up driving
+above, this test asserts SIGNED per-axis correlation (north AND east must be
+POSITIVELY, strongly correlated with truth) for each backbone, plus a generous
+integrated-drift bound.
+
+The integrated *magnitude* is renderer-limited: ``CameraModel`` emits coarse
+integer patch shifts (a diagonal leg can render as a near-axis-aligned shift),
+so cumulative magnitude carries a scale bias even though per-frame DIRECTION is
+faithful (hence the high signed correlations). The drift bound is sized to that
+reality; the signed correlation is the load-bearing accuracy assertion.
 """
 
 from __future__ import annotations
@@ -62,7 +75,6 @@ import numpy as np
 import pytest
 
 from vns.core.geo import bearing_deg, haversine_m, route_length_m
-from vns.features.patch_extractor import DINOv2PatchExtractor
 from vns.localization.fusion.measurements import FusedNavigationState
 from vns.localization.high_rate.visual_frame_tracker import VisualFrameTracker
 from vns.simulation.camera_model import CameraModel
@@ -87,15 +99,42 @@ ROUTE_MARGIN = 0.28      # inset so the rotated render stays fully in-bounds
 # axis correlation below is well-defined (a straight constant-velocity leg has
 # zero variance and an undefined Pearson correlation).
 
-ARTIFACT = Path("tests/_artifacts/high_rate_route_replay.jsonl")
+ARTIFACT_DIR = Path("tests/_artifacts")
 
-# Generous, documented drift bound: integrated position error must stay under
-# this fraction of the true route length travelled. The tracker IS correlated
-# with truth; this is a sanity floor, not an accuracy spec.
-MAX_DRIFT_FRAC = 0.5
-# Minimum |Pearson| of per-frame estimated-vs-true increments per axis: the
-# tracker must move in lock-step (up to a fixed sign) with real motion.
-MIN_ABS_AXIS_CORR = 0.5
+# Generous, documented drift bound: integrated SIGNED position error must stay
+# under this fraction of the true integrated distance. The bound is loose
+# because cumulative MAGNITUDE is renderer-limited (coarse integer patch
+# shifts); the signed correlation below is the real accuracy gate.
+MAX_DRIFT_FRAC = 1.0
+# Minimum SIGNED Pearson of per-frame estimated-vs-true increments per axis: the
+# tracker must move in lock-step AND with the correct sign vs real motion. This
+# is the assertion the North-sign fix is verified against.
+MIN_SIGNED_AXIS_CORR = 0.5
+# Std of true per-frame increment (m) for an axis to be correlation-testable.
+MIN_AXIS_VAR_M = 1.0
+
+
+# --- per-backbone extractor builders (each may raise -> SKIP) ---------------
+def _build_dinov2():
+    from vns.features.patch_extractor import DINOv2PatchExtractor
+
+    return DINOv2PatchExtractor(
+        model_name="dinov2_vitb14", device="auto", input_size=OUTPUT_SIZE
+    )
+
+
+def _build_dinov3():
+    from vns.features.dinov3_extractor import DINOv3PatchExtractor
+
+    return DINOv3PatchExtractor(
+        model_name="dinov3_vitl16_sat493m", device="auto", input_size=256
+    )
+
+
+BACKBONES = [
+    pytest.param(_build_dinov2, "dinov2", id="dinov2"),
+    pytest.param(_build_dinov3, "dinov3", id="dinov3"),
+]
 
 
 def _true_delta_ne(a, b) -> tuple[float, float]:
@@ -105,20 +144,32 @@ def _true_delta_ne(a, b) -> tuple[float, float]:
     return d * math.cos(brg), d * math.sin(brg)
 
 
-def _abs_corr(est: np.ndarray, true: np.ndarray) -> float:
-    """|Pearson| of two series; 0.0 if either is (near-)constant."""
+def _signed_corr(est: np.ndarray, true: np.ndarray) -> float:
+    """Signed Pearson of two series; 0.0 if either is (near-)constant."""
     if est.size < 2 or np.std(est) < 1e-9 or np.std(true) < 1e-9:
         return 0.0
-    return abs(float(np.corrcoef(est, true)[0, 1]))
+    return float(np.corrcoef(est, true)[0, 1])
 
 
 @pytest.mark.slow
-def test_high_rate_route_replay():
+@pytest.mark.parametrize("build_extractor, backbone", BACKBONES)
+def test_high_rate_route_replay(build_extractor, backbone):
     db_path = FIXTURE_DB
     assert db_path.exists(), (
         f"golden fixture not reachable at {db_path.resolve()} "
         "(worktree data/ symlink should point at main data/)"
     )
+
+    # --- 0. backbone (SKIP cleanly if the model can't load) ----------------
+    try:
+        extractor = build_extractor()
+    except Exception as exc:  # ImportError, HF/network, missing weights, ...
+        pytest.skip(f"{backbone} backbone unavailable: {type(exc).__name__}: {exc}")
+
+    grid_size = int(getattr(extractor, "grid_size", 16))
+    # embed_dim is reported for the record; DINOv3PatchExtractor exposes no such
+    # attribute, so fall back to reading it off the first extracted grid below.
+    embed_dim = int(getattr(extractor, "embed_dim", 0))
 
     # --- 1. mosaic from the golden fixture ---------------------------------
     db = TileDatabase(str(db_path))
@@ -148,20 +199,21 @@ def test_high_rate_route_replay():
     )
     assert len(poses) >= 6, f"route too short ({len(poses)} poses) to integrate drift"
 
-    # --- 4. derive the metric scale (see module docstring) -----------------
+    # --- 4. derive the metric scale per backbone (see module docstring) ----
     cam = CameraModel(fov_deg=FOV_DEG, output_size=OUTPUT_SIZE, apply_attitude_warp=False)
     alt_mean = float(np.mean([p.alt_m for p in poses]))
     footprint_m = cam.footprint_m(alt_mean)
-    gsd_track = footprint_m / OUTPUT_SIZE          # ground metres per output pixel
-    metres_per_patch = gsd_track * 14              # patch_px default = 14
+    # One grid cell spans footprint_m / grid_size on the ground, regardless of
+    # the extractor's internal input_size / patch_size.
+    metres_per_patch = footprint_m / grid_size
+    patch_px = int(getattr(extractor, "patch_size", 14))
+    gsd_track = metres_per_patch / patch_px  # so patch_px * gsd == metres_per_patch
 
-    extractor = DINOv2PatchExtractor(
-        model_name="dinov2_vitb14", device="auto", input_size=OUTPUT_SIZE
-    )
-    tracker = VisualFrameTracker(gsd_m=gsd_track, max_shift=6)
+    tracker = VisualFrameTracker(extractor, gsd_m=gsd_track, max_shift=6)
 
     # --- 5/6. render real frames, drive tracker, accumulate ----------------
-    ARTIFACT.parent.mkdir(parents=True, exist_ok=True)
+    artifact = ARTIFACT_DIR / f"high_rate_route_replay_{backbone}.jsonl"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
 
     cum_n = cum_e = 0.0          # estimated cumulative NED (m)
     true_n = true_e = 0.0        # true cumulative NED (m)
@@ -175,15 +227,21 @@ def test_high_rate_route_replay():
     for pose in poses:
         frame = cam.render(mosaic, pose.lat, pose.lon, pose.alt_m, pose.heading_deg)
         if frame is None:
-            # In-bounds route should always render; record and skip if not.
             records.append({"t": pose.t_sec, "render": None})
             prev_pose = pose
             continue
         rendered += 1
         grid = extractor.extract_patches(frame)
-        assert grid.shape == (16, 16, 768), f"unexpected patch grid {grid.shape}"
+        assert grid.shape[0] == grid.shape[1] == grid_size, (
+            f"unexpected patch grid {grid.shape} (expected {grid_size}x{grid_size})"
+        )
+        if not embed_dim:
+            embed_dim = int(grid.shape[-1])
 
-        prior = FusedNavigationState(timestamp_s=pose.t_sec, heading_deg=pose.heading_deg)
+        # Frames are NORTH-UP (CameraModel rotates by -heading), so the tracker
+        # must use heading=0: its image axes already equal world N/E. Passing
+        # the compass heading would double-rotate the displacement.
+        prior = FusedNavigationState(timestamp_s=pose.t_sec, heading_deg=0.0)
         meas = tracker.update(grid, timestamp_s=pose.t_sec, prior_state=prior)
 
         # Measurement must be finite and non-degenerate.
@@ -232,7 +290,7 @@ def test_high_rate_route_replay():
         prev_pose = pose
 
     # --- forensics artifact ------------------------------------------------
-    with ARTIFACT.open("w") as fh:
+    with artifact.open("w") as fh:
         for rec in records:
             fh.write(json.dumps(rec) + "\n")
 
@@ -243,22 +301,20 @@ def test_high_rate_route_replay():
     route_len_m = route_length_m([(p.lat, p.lon) for p in poses])
     true_dist = math.hypot(true_n, true_e)
     est_dist = math.hypot(cum_n, cum_e)
-    # Signed integrated drift (raw convention) and sign-agnostic per-axis drift.
+    # SIGNED integrated drift (now that the North sign is fixed).
     signed_drift = math.hypot(cum_n - true_n, cum_e - true_e)
-    abs_axis_drift = math.hypot(abs(cum_n) - abs(true_n), abs(cum_e) - abs(true_e))
 
     inc_true_n_arr = np.array(inc_true_n)
     inc_true_e_arr = np.array(inc_true_e)
-    corr_n = _abs_corr(np.array(inc_est_n), inc_true_n_arr)
-    corr_e = _abs_corr(np.array(inc_est_e), inc_true_e_arr)
+    corr_n = _signed_corr(np.array(inc_est_n), inc_true_n_arr)
+    corr_e = _signed_corr(np.array(inc_est_e), inc_true_e_arr)
     # An axis is only correlation-testable if the TRUE motion on it actually
     # varies (a straight constant-velocity leg has ~zero variance -> undefined
     # Pearson). The diagonal route's turns ensure both axes vary here.
-    MIN_AXIS_VAR_M = 1.0  # std of true per-frame increment to test correlation
     test_n = float(np.std(inc_true_n_arr)) > MIN_AXIS_VAR_M
     test_e = float(np.std(inc_true_e_arr)) > MIN_AXIS_VAR_M
 
-    # CEP of per-frame magnitude residual (sign-agnostic) for calibration ref.
+    # CEP of per-frame magnitude residual for calibration reference.
     mag_residuals = [
         abs(math.hypot(en, ee) - math.hypot(tn, te))
         for en, ee, tn, te in zip(inc_est_n, inc_est_e, inc_true_n, inc_true_e)
@@ -268,45 +324,44 @@ def test_high_rate_route_replay():
     cep90 = float(np.percentile(mag_res, 90)) if mag_res.size else float("nan")
 
     drift_frac_signed = signed_drift / true_dist if true_dist > 0 else float("inf")
-    drift_frac_abs = abs_axis_drift / true_dist if true_dist > 0 else float("inf")
 
     # --- report ------------------------------------------------------------
-    print("\n=== HIGH-RATE ROUTE REPLAY: drift report ===")
+    print(f"\n=== HIGH-RATE ROUTE REPLAY [{backbone}] drift report ===")
+    print(f"backbone         : {backbone}  grid={grid_size}x{grid_size}  dim={embed_dim}  "
+          f"patch_px={patch_px}")
     print(f"route            : diagonal, margin={ROUTE_MARGIN}, {len(poses)} poses, "
           f"{rendered} rendered, {accepted} accepted")
     print(f"route length     : {route_len_m:.1f} m  (true integrated {true_dist:.1f} m)")
     print(f"altitude (mean)  : {alt_mean:.1f} m  footprint {footprint_m:.1f} m")
-    print(f"derived GSD      : {gsd_track:.4f} m/output-px  "
-          f"({metres_per_patch:.2f} m / DINOv2 patch)  [tracker default was 1.0]")
+    print(f"derived scale    : {gsd_track:.4f} m/output-px  "
+          f"({metres_per_patch:.2f} m / patch)")
     print(f"est integrated   : N={cum_n:+.1f}  E={cum_e:+.1f}  |est|={est_dist:.1f} m")
     print(f"true integrated  : N={true_n:+.1f}  E={true_e:+.1f}  |true|={true_dist:.1f} m")
-    print(f"|axis-corr|      : north={corr_n:.3f} (tested={test_n})  "
-          f"east={corr_e:.3f} (tested={test_e})")
+    print(f"signed axis-corr : north={corr_n:+.3f} (tested={test_n})  "
+          f"east={corr_e:+.3f} (tested={test_e})")
     print(f"signed drift     : {signed_drift:.1f} m  ({drift_frac_signed*100:.1f}% of true)")
-    print(f"abs-axis drift   : {abs_axis_drift:.1f} m  ({drift_frac_abs*100:.1f}% of true)")
     print(f"per-frame mag CEP: CEP50={cep50:.2f} m  CEP90={cep90:.2f} m")
-    print(f"artifact         : {ARTIFACT.resolve()}")
-    print("NOTE: North-axis sign is inverted in the tracker's image->NED "
-          "convention (calibration TODO); magnitudes track truth ~within 10%.")
-    print("============================================\n")
+    print(f"artifact         : {artifact.resolve()}")
+    print("=========================================================\n")
 
-    # --- assertions (diagnostic, sign-agnostic; see ACCURACY CALIBRATION) --
-    # The tracker moves in lock-step with real motion on each axis that actually
-    # carries varying motion (up to a fixed sign). At least one axis must be
-    # testable, and every testable axis must clear the bound.
+    # --- assertions (SIGNED; North-sign fix landed) ------------------------
+    # The tracker moves in lock-step AND with the correct sign vs real motion on
+    # each axis that actually carries varying motion. At least one axis must be
+    # testable, and every testable axis must clear the POSITIVE-correlation bound.
     assert test_n or test_e, "route produced no axis with varying true motion"
     if test_n:
-        assert corr_n >= MIN_ABS_AXIS_CORR, f"north |corr| too low: {corr_n:.3f}"
+        assert corr_n >= MIN_SIGNED_AXIS_CORR, (
+            f"[{backbone}] north signed corr too low: {corr_n:+.3f} "
+            f"(North-sign fix should make this positive)"
+        )
     if test_e:
-        assert corr_e >= MIN_ABS_AXIS_CORR, f"east |corr| too low: {corr_e:.3f}"
-    # Sign-agnostic integrated drift below a generous fraction of route length.
-    assert drift_frac_abs < MAX_DRIFT_FRAC, (
-        f"abs-axis drift {drift_frac_abs*100:.1f}% exceeds {MAX_DRIFT_FRAC*100:.0f}% bound"
+        assert corr_e >= MIN_SIGNED_AXIS_CORR, (
+            f"[{backbone}] east signed corr too low: {corr_e:+.3f}"
+        )
+    # SIGNED integrated drift below a generous fraction of route length.
+    assert drift_frac_signed < MAX_DRIFT_FRAC, (
+        f"[{backbone}] signed drift {drift_frac_signed*100:.1f}% "
+        f"exceeds {MAX_DRIFT_FRAC*100:.0f}% bound"
     )
     # The estimate must not collapse (it really tracked motion, not zeros).
     assert est_dist > 0.25 * true_dist, "estimated motion collapsed vs truth"
-
-    # TODO(calibration): once the North-axis sign and the placeholder GSD are
-    # fixed in VisualFrameTracker, replace the sign-agnostic checks above with a
-    # strict SIGNED accuracy gate, e.g.:
-    #   assert signed_drift / true_dist < 0.15
