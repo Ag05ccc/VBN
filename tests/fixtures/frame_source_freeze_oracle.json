@@ -1,0 +1,260 @@
+{
+  "alt_ft": 500.0,
+  "description": "Golden event-stream oracle for the STEP-0 match_frame(frame_source=None) byte-identical seam. Base64 image blobs are reduced to presence+shape.",
+  "duration_s": 2.0,
+  "events": [
+    {
+      "camera_frame_b64": {
+        "height": 224,
+        "n_bytes": 51274,
+        "present": true,
+        "width": 224
+      },
+      "camera_frame_format": "PNG",
+      "candidates": [
+        {
+          "distance": 4.76837158203125e-07,
+          "lat": 37.77453100159486,
+          "lon": -122.4199891090393,
+          "rank": 0,
+          "score": 0.9999995231628418,
+          "tile_id": -1
+        }
+      ],
+      "error_m": 1.7345572919379162,
+      "estimated_footprint": [
+        {
+          "lat": 37.77562677180579,
+          "lon": -122.42002575368981
+        },
+        {
+          "lat": 37.774559966530035,
+          "lon": -122.41860280811493
+        },
+        {
+          "lat": 37.77343523138393,
+          "lon": -122.4199524643888
+        },
+        {
+          "lat": 37.77450203665968,
+          "lon": -122.42137540996369
+        }
+      ],
+      "estimated_position": {
+        "alt_m": null,
+        "heading_deg": null,
+        "lat": 37.77453100159486,
+        "lon": -122.4199891090393
+      },
+      "footprint": [
+        {
+          "lat": 37.775619260136125,
+          "lon": -122.42000845728036
+        },
+        {
+          "lat": 37.77455245486037,
+          "lon": -122.41858551185005
+        },
+        {
+          "lat": 37.77342771971426,
+          "lon": -122.4199351679868
+        },
+        {
+          "lat": 37.77449452499002,
+          "lon": -122.4213581134171
+        }
+      ],
+      "frame_index": 0,
+      "gate_radius_m": 800.0,
+      "low_rate_ran": true,
+      "matcher": "template",
+      "matcher_debug": null,
+      "schedule_reason": null,
+      "status": "accepted",
+      "t_sec": 0.0,
+      "total_frames": 3,
+      "true_position": {
+        "alt_m": 149.28004768127852,
+        "heading_deg": 43.48583018807881,
+        "lat": 37.774523489925194,
+        "lon": -122.41997181263358
+      },
+      "uncertainty_m": null,
+      "zoom": 15
+    },
+    {
+      "camera_frame_b64": {
+        "height": 224,
+        "n_bytes": 51734,
+        "present": true,
+        "width": 224
+      },
+      "camera_frame_format": "PNG",
+      "candidates": [
+        {
+          "distance": 7.748603820800781e-07,
+          "lat": 37.77476845145605,
+          "lon": -122.41968870162964,
+          "rank": 0,
+          "score": 0.9999992251396179,
+          "tile_id": -1
+        }
+      ],
+      "error_m": 1.1241598346047548,
+      "estimated_footprint": [
+        {
+          "lat": 37.77587212849402,
+          "lon": -122.41972560836716
+        },
+        {
+          "lat": 37.774797623458284,
+          "lon": -122.41829239299058
+        },
+        {
+          "lat": 37.77366477441807,
+          "lon": -122.41965179489212
+        },
+        {
+          "lat": 37.77473927945381,
+          "lon": -122.4210850102687
+        }
+      ],
+      "estimated_position": {
+        "alt_m": null,
+        "heading_deg": null,
+        "lat": 37.77476845145605,
+        "lon": -122.41968870162964
+      },
+      "footprint": [
+        {
+          "lat": 37.77586206604474,
+          "lon": -122.4197268449821
+        },
+        {
+          "lat": 37.774787561009,
+          "lon": -122.41829362980059
+        },
+        {
+          "lat": 37.77365471196879,
+          "lon": -122.41965303151711
+        },
+        {
+          "lat": 37.77472921700453,
+          "lon": -122.42108624669862
+        }
+      ],
+      "frame_index": 1,
+      "gate_radius_m": 800.0,
+      "low_rate_ran": true,
+      "matcher": "template",
+      "matcher_debug": null,
+      "schedule_reason": null,
+      "status": "accepted",
+      "t_sec": 0.9999999999999999,
+      "total_frames": 3,
+      "true_position": {
+        "alt_m": 150.3572113667882,
+        "heading_deg": 43.485930689083375,
+        "lat": 37.77475838900676,
+        "lon": -122.4196899382496
+      },
+      "uncertainty_m": null,
+      "zoom": 15
+    },
+    {
+      "camera_frame_b64": {
+        "height": 224,
+        "n_bytes": 52530,
+        "present": true,
+        "width": 224
+      },
+      "camera_frame_format": "PNG",
+      "candidates": [
+        {
+          "distance": 2.980232238769531e-07,
+          "lat": 37.7750059005546,
+          "lon": -122.41938829421997,
+          "rank": 0,
+          "score": 0.9999997019767761,
+          "tile_id": -1
+        }
+      ],
+      "error_m": 2.232862249497742,
+      "estimated_footprint": [
+        {
+          "lat": 37.776136533360024,
+          "lon": -122.41942609787633
+        },
+        {
+          "lat": 37.7750357814078,
+          "lon": -122.41795787810196
+        },
+        {
+          "lat": 37.77387526774918,
+          "lon": -122.41935049056362
+        },
+        {
+          "lat": 37.774976019701406,
+          "lon": -122.42081871033798
+        }
+      ],
+      "estimated_position": {
+        "alt_m": null,
+        "heading_deg": null,
+        "lat": 37.7750059005546,
+        "lon": -122.41938829421997
+      },
+      "footprint": [
+        {
+          "lat": 37.77612392029473,
+          "lon": -122.41944586582098
+        },
+        {
+          "lat": 37.77502316834251,
+          "lon": -122.4179776462971
+        },
+        {
+          "lat": 37.77386265468389,
+          "lon": -122.41937025852117
+        },
+        {
+          "lat": 37.77496340663611,
+          "lon": -122.42083847804504
+        }
+      ],
+      "frame_index": 2,
+      "gate_radius_m": 800.0,
+      "low_rate_ran": true,
+      "matcher": "template",
+      "matcher_debug": null,
+      "schedule_reason": null,
+      "status": "accepted",
+      "t_sec": 2.0000000000000004,
+      "total_frames": 3,
+      "true_position": {
+        "alt_m": 154.0294628049156,
+        "heading_deg": 43.48611473559378,
+        "lat": 37.77499328748931,
+        "lon": -122.41940806217107
+      },
+      "uncertainty_m": null,
+      "zoom": 15
+    }
+  ],
+  "fov_deg": 60.0,
+  "frame_format": "PNG",
+  "grid_size": 3,
+  "matcher": "template",
+  "record_hz": 1.0,
+  "route_waypoints": [
+    [
+      37.7745,
+      -122.42
+    ],
+    [
+      37.7755,
+      -122.4188
+    ]
+  ],
+  "zoom": 15
+}

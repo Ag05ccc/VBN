@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 
 from vns.core.geo import haversine_m
 from vns.matching.results import MatchResult
 from vns.pipeline.matcher_factory import MatcherBundle
+
+if TYPE_CHECKING:
+    from vns.simulation.frame_source import FrameSource
 
 
 @dataclass(frozen=True)
@@ -59,9 +62,17 @@ def match_frame(
     gate: Any | None,
     options: FrameMatchOptions,
     match_state: FrameMatchState,
+    frame_source: "FrameSource | None" = None,
 ) -> FrameMatchOutput:
-    """Render one UAV frame and dispatch it to the configured matcher."""
-    frame = _render_frame(camera, mosaic, state, options.tile_aligned)
+    """Render one UAV frame and dispatch it to the configured matcher.
+
+    When ``frame_source`` is ``None`` (the default) the frame is produced by the
+    existing ``CameraModel`` render path and behavior is byte-identical to the
+    pre-seam pipeline. When a ``FrameSource`` is supplied, the per-pose frame is
+    delegated to it instead (STEP-0 runtime-wiring seam); the matcher dispatch
+    and event schema are unchanged regardless of which path produced the frame.
+    """
+    frame = _render_frame(camera, mosaic, state, options.tile_aligned, frame_source)
     if frame is None:
         return FrameMatchOutput(
             frame=None,
@@ -120,7 +131,20 @@ def _dispatch_matcher(
     )
 
 
-def _render_frame(camera: Any, mosaic: Any, state: Any, tile_aligned: bool) -> Any | None:
+def _render_frame(
+    camera: Any,
+    mosaic: Any,
+    state: Any,
+    tile_aligned: bool,
+    frame_source: "FrameSource | None" = None,
+) -> Any | None:
+    if frame_source is not None:
+        # STEP-0 seam: delegate frame production to the external source, keyed by
+        # the pose. The pose is the canonical NavigationState boundary message.
+        from vns.communication.messages import NavigationState
+
+        pose = NavigationState.from_sim_state(state)
+        return frame_source.get_frame(pose)
     if tile_aligned:
         return camera.render_tile_aligned(mosaic, state.lat, state.lon)
     return camera.render(

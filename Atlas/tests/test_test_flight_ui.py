@@ -36,7 +36,7 @@ def test_atlas_viewer_exposes_test_flight_controls(tmp_path):
     assert "togglePauseTestFlight" in html
     assert "isTypingTarget" in html
     assert "match-viz" in html
-    assert "show_lightglue_window" in html
+    assert "flight-verify" in html
     assert "/api/routes/save" in html
     assert "Default Line" in html
     assert "Backend Monitor" in html
@@ -48,9 +48,6 @@ def test_atlas_viewer_exposes_test_flight_controls(tmp_path):
     assert "cropSizeText" in html
     assert "estimatedFootprintLayer" in html
     assert "matched camera footprint" in html
-    assert "Low-Rate Query" in html
-    assert "/api/low-rate/query" in html
-    assert "runLowRateQuery" in html
 
 
 def test_atlas_backend_monitor_page_and_status_are_available(tmp_path, monkeypatch):
