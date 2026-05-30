@@ -81,6 +81,10 @@ ROUTES_PATH = PROJECT_ROOT / "data" / "routes.json"
 # Flight recordings (gitignored). One JSONL of event dicts + a manifest.json per
 # run, replayed READ-ONLY by the /replay page (no matcher, no sim).
 RECORDINGS_DIR = PROJECT_ROOT / "recordings"
+# Frozen synthetic benchmark routes (sweep-1..N, sivri1, ...) shipped under
+# data/benchmarks/. Surfaced read-only in the Test Flight route selector so the
+# default "sweep-1" route is selectable without hand-drawing it.
+BENCH_ROUTES_DIR = REPO_ROOT / "data" / "benchmarks" / "faiss_verify" / "routes"
 
 # Track the current tile download for live progress reporting.
 download_lock = threading.Lock()
@@ -779,11 +783,25 @@ def tile_zooms_response(path: Path | str = DB_PATH) -> dict:
     if not db_path.exists():
         return {"zooms": []}
     by_zoom = get_tile_bounds(str(db_path))
+    all_lats, all_lons = [], []
+    for info in by_zoom.values():
+        all_lats.extend([info["lat_min"], info["lat_max"]])
+        all_lons.extend([info["lon_min"], info["lon_max"]])
+    # Additive "bounds" field (existing callers only read zoom/count): lets the
+    # Replay page frame the map on the downloaded-tile coverage instead of a
+    # far-away default location.
+    bounds = None
+    if all_lats and all_lons:
+        bounds = {
+            "lat_min": min(all_lats), "lat_max": max(all_lats),
+            "lon_min": min(all_lons), "lon_max": max(all_lons),
+        }
     return {
         "zooms": [
             {"zoom": int(zoom), "count": len(info["tiles"])}
             for zoom, info in sorted(by_zoom.items())
-        ]
+        ],
+        "bounds": bounds,
     }
 
 
@@ -1196,6 +1214,44 @@ def default_route_from_regions(regions: list[dict]) -> dict | None:
     }
 
 
+def load_benchmark_routes(directory: Path | str = BENCH_ROUTES_DIR) -> list[dict]:
+    """Load frozen benchmark routes (sweep-*.json etc.) as read-only entries.
+
+    These store waypoints as [lat, lon] pairs under a "waypoints" key, which
+    ``_parse_route_payload`` already understands. Returned sorted so "sweep-1"
+    comes before "sweep-10" (natural-ish: numeric suffix when present).
+    """
+    route_dir = Path(directory)
+    if not route_dir.is_dir():
+        return []
+    entries = []
+    for path in route_dir.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        name = str(data.get("name") or path.stem).strip()
+        points = _parse_route_payload(data.get("waypoints", data.get("points")))
+        if not name or len(points) < 2:
+            continue
+        entries.append({
+            "name": name,
+            "readonly": True,
+            "points": [{"lat": lat, "lon": lon} for lat, lon in points],
+        })
+
+    def _sort_key(entry: dict) -> tuple:
+        name = entry["name"]
+        head, _, tail = name.rpartition("-")
+        if head and tail.isdigit():
+            return (head, 0, int(tail))
+        return (name, 1, 0)
+
+    return sorted(entries, key=_sort_key)
+
+
 def routes_response(regions: list[dict] | None = None) -> dict:
     if regions is None:
         regions = cluster_regions(get_tile_bounds(str(DB_PATH)))
@@ -1205,6 +1261,13 @@ def routes_response(regions: list[dict] | None = None) -> dict:
     if default_route:
         routes.append(default_route)
     routes.extend(library["routes"])
+    # Append frozen benchmark routes (sweep-1.., sivri1) the user can fly without
+    # redrawing them. Skip any whose name a user-saved route already provides.
+    existing = {r["name"] for r in routes}
+    for bench in load_benchmark_routes():
+        if bench["name"] not in existing:
+            routes.append(bench)
+            existing.add(bench["name"])
     return {"routes": routes}
 
 
@@ -1455,7 +1518,7 @@ def make_match_detail_html(db_path: str) -> str:
   }
   .metric b { display: block; color: #fff; margin-top: 3px; font-size: 14px; }
   .legend {
-    position: absolute; z-index: 900; right: 10px; top: 54px;
+    position: absolute; z-index: 900; right: 10px; top: 88px;
     background: rgba(5, 8, 11, 0.88); border: 1px solid #16303d;
     padding: 8px 10px; border-radius: 6px;
   }
@@ -2260,7 +2323,7 @@ def make_dataset_html(db_path: str) -> str:
     border-radius: 8px; font-size: 12px; border: 1px solid #555;
   }}
 
-  #info {{ top: 78px; right: 10px; max-width: 280px; }}
+  #info {{ top: 88px; right: 10px; max-width: 280px; }}
   #info h3 {{ margin: 0 0 8px 0; color: #0f0; font-size: 15px; }}
   #info .stat {{ color: #aaa; margin: 2px 0; }}
   #info .stat b {{ color: #fff; }}
@@ -2334,8 +2397,10 @@ def make_dataset_html(db_path: str) -> str:
   .spinner {{ display: inline-block; animation: spin 1s linear infinite; }}
   @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
 
+  /* Shifted right of the top-left Leaflet zoom (+/-) control so the
+     'Remove selected tiles' button no longer sits on the zoom-out (-). */
   #remove-panel {{
-    top: 78px; left: 10px; width: 300px; border-color: #b53a3a;
+    top: 78px; left: 52px; width: 300px; border-color: #b53a3a;
   }}
   #remove-panel h3 {{ margin: 0 0 8px 0; color: #ff6f6f; font-size: 15px; }}
   #remove-panel .row {{ margin: 5px 0; }}
@@ -2987,6 +3052,7 @@ var useFusion = false;
 var eventCache = {};          // index -> full event dict (lazy)
 var compareSeries = null;     // [{i,error_m}] from a second recording
 var listCache = [];
+var centerOnFirstFrame = false;  // one-shot: pan to a freshly loaded recording
 
 // ---- Live render layers (read-only) ----
 var trueMarker = null, estimatedMarker = null;
@@ -3099,6 +3165,13 @@ function showMatchViz(debug) {
 // SAME event render as the live Map page (markers, footprints, candidates,
 // camera frame, FAISS + LightGlue panels) — operating on a loaded event.
 function drawFlightEvent(ev) {
+  // First event after loading a recording: center the map on the flight so the
+  // operator lands over their data (B1).
+  if (centerOnFirstFrame) {
+    centerOnFirstFrame = false;
+    var p0 = ev.true_position || ev.estimated_position;
+    if (p0) map.setView([p0.lat, p0.lon], Math.max(map.getZoom(), 14));
+  }
   if (ev.footprint && ev.footprint.length) {
     var footprint = ev.footprint.map(function(p) { return [p.lat, p.lon]; });
     if (footprintLayer) map.removeLayer(footprintLayer);
@@ -3360,6 +3433,7 @@ function applyLoaded(d, rec) {
   document.getElementById('btn-seek-tl').disabled = (seekTargets.first_track_lost == null);
   drawScheduleStrip();
   drawErrorCurve();
+  centerOnFirstFrame = true;  // drawFlightEvent() pans to the first frame once
   if (nFrames > 0) showFrame(0);
   else document.getElementById('frame-label').textContent = 'recording has no frames';
 }
@@ -3470,7 +3544,23 @@ document.addEventListener('keydown', function(e) {
 });
 
 window.addEventListener('resize', function() { drawScheduleStrip(); drawErrorCurve(); });
+
+// Open the map over the DOWNLOADED-TILE coverage (not a far-away default).
+// Once a recording loads, applyLoaded() re-centers on its first frame.
+var didFitCoverage = false;
+function fitToCoverage() {
+  fetch('/api/tile-zooms').then(function(r) { return r.json(); }).then(function(d) {
+    if (loadedPath) return;            // a recording already framed the map
+    var b = d && d.bounds;
+    if (b) {
+      map.fitBounds([[b.lat_min, b.lon_min], [b.lat_max, b.lon_max]], {padding: [40, 40], maxZoom: 16});
+      didFitCoverage = true;
+    }
+  }).catch(function() {});
+}
+
 loadList();
+fitToCoverage();
 setTimeout(function() { map.invalidateSize(); drawScheduleStrip(); drawErrorCurve(); }, 150);
 </script>
 </body>
@@ -3507,7 +3597,8 @@ def make_html(db_path: str) -> str:
     # Dataset/config selector — GUI no longer hard-codes "atlas_local".
     available_configs = list_config_profiles()
     default_config = next(
-        (c for c in ("eskisehir_z15", "eskisehir_z14", "atlas_local") if c in available_configs),
+        (c for c in ("eskisehir_z15_dinov3_vlad", "eskisehir_z15", "eskisehir_z14", "atlas_local")
+         if c in available_configs),
         available_configs[0] if available_configs else "atlas_local",
     )
     config_options = "\n".join(
@@ -3527,7 +3618,9 @@ def make_html(db_path: str) -> str:
 <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
 <style>
   body {{ margin: 0; padding: 0; font-family: monospace; }}
-  #map {{ position: absolute; top: 0; left: 0; right: 0; bottom: 0; }}
+  /* Nav bar is a fixed 34px strip; the map + every floating panel/Leaflet
+     control must start BELOW it so nothing hides under the bar. */
+  #map {{ position: absolute; top: 34px; left: 0; right: 0; bottom: 0; }}
 
   .panel {{
     position: absolute; z-index: 1000;
@@ -3558,9 +3651,39 @@ def make_html(db_path: str) -> str:
   }}
   .panel.collapsed .panel-body {{ display: none; }}
   #flight-panel {{
-    top: 165px; right: 10px; width: 310px; max-height: 500px; overflow-y: auto;
+    top: 44px; right: 10px; width: 310px; max-height: calc(100vh - 220px); overflow-y: auto;
     border-color: #00bcd4;
   }}
+  /* Live Metrics is its own draggable/collapsible panel (split out of the
+     flight panel) so the operator can move/hide it independently. */
+  #live-metrics-panel {{
+    bottom: 10px; right: 10px; width: 310px; max-height: 46vh; overflow-y: auto;
+    border-color: #8bc34a;
+  }}
+  #live-metrics-panel h3 {{ margin: 0 0 8px 0; color: #8bc34a; font-size: 15px; }}
+  #live-metrics-panel .metric {{ color: #aaa; margin: 3px 0; }}
+  #live-metrics-panel .metric b {{ color: #fff; }}
+  #live-metrics-panel .live-head {{
+    color: #8bc34a; font-weight: bold; margin: 6px 0 3px; font-size: 12px;
+  }}
+  #live-metrics-panel .pill {{
+    display: inline-block; padding: 1px 7px; border-radius: 9px; font-size: 11px;
+    border: 1px solid #2a3a44;
+  }}
+  #live-metrics-panel .pill.fused {{ color: #00e5ff; border-color: #00e5ff; }}
+  #live-metrics-panel .pill.raw {{ color: #ffd54f; border-color: #ffd54f; }}
+  /* Collapsed-by-default analysis panels — anchored so they never stack at
+     top:0 under the nav bar. */
+  #error-graph-panel {{ left: 10px; bottom: 96px; width: 300px; }}
+  #stats-panel {{ left: 10px; bottom: 52px; width: 300px; }}
+  #faiss-panel {{ left: 10px; bottom: 10px; width: 300px; }}
+  /* The flight-panel param groups (common / low-rate / high-rate). */
+  #flight-panel .group-head {{
+    color: #00e5ff; font-weight: bold; margin: 10px 0 4px; font-size: 12px;
+    text-transform: uppercase; letter-spacing: 0.4px;
+    border-top: 1px solid #1f3a45; padding-top: 8px;
+  }}
+  #flight-panel .group-head:first-of-type {{ border-top: none; padding-top: 0; }}
   #flight-panel h3 {{ margin: 0 0 8px 0; color: #00e5ff; font-size: 15px; }}
   #flight-panel .row {{ margin: 5px 0; display: flex; align-items: center; gap: 6px; }}
   #flight-panel label {{ color: #aaa; width: 92px; flex: 0 0 92px; }}
@@ -3632,7 +3755,7 @@ def make_html(db_path: str) -> str:
   #faiss-panel {{ border-color: #ffd54f; }}
   #faiss-panel h3 {{ color: #ffd54f; }}
   #camera-panel {{
-    left: 60px; top: 10px; width: 260px;
+    left: 60px; top: 44px; width: 260px;
     border-color: #00bcd4;
   }}
   #camera-panel h3 {{ margin: 0 0 8px 0; color: #00e5ff; font-size: 15px; }}
@@ -3674,113 +3797,120 @@ def make_html(db_path: str) -> str:
 
 <div id="flight-panel" class="panel">
   <h3>VBN Test Flight</h3>
-  <div class="metric">Route: <b id="route-count">0 points</b></div>
+
+  <!-- ===== COMMON / general params (apply to the whole flight) ===== -->
+  <div class="group-head" title="General settings that apply to the whole simulated flight.">Common</div>
+  <div class="metric" title="How many waypoints are in the route the UAV will fly.">Route: <b id="route-count">0 points</b></div>
   <div class="row">
-    <label>Saved Route</label>
-    <select id="route-select"></select>
+    <label title="Pick a saved or benchmark route, then Load it onto the map. The active route is remembered as you move between Atlas pages.">Saved Route</label>
+    <select id="route-select" title="Pick a saved or benchmark route to load onto the map."></select>
   </div>
   <div>
-    <button class="mini-btn" onclick="loadSelectedRoute()">Load</button>
-    <button class="mini-btn" onclick="saveCurrentRoute()">Save</button>
-    <button class="mini-btn" onclick="deleteSelectedRoute()">Delete</button>
+    <button class="mini-btn" onclick="loadSelectedRoute()" title="Draw the selected route on the map and make it the active flight path.">Load</button>
+    <button class="mini-btn" onclick="saveCurrentRoute()" title="Save the route currently drawn on the map under a name you choose.">Save</button>
+    <button class="mini-btn" onclick="deleteSelectedRoute()" title="Delete the selected saved route.">Delete</button>
   </div>
   <div id="route-save-status"></div>
-  <div class="row"><label title="Record every frame to a JSONL under Atlas/recordings/ for the Replay page.">Record</label><input id="flight-record" type="checkbox" checked></div>
+  <div class="row"><label title="Save every frame of this flight to a recording you can scrub later on the Replay page.">Record</label><input id="flight-record" type="checkbox" checked title="Save every frame to a recording for the Replay page."></div>
+  <div class="row">
+    <label title="The imagery dataset + matcher config the UAV localizes against (defines the satellite tiles, FAISS index and zoom).">Dataset</label>
+    <select id="flight-config" title="The imagery dataset / config to localize against.">
+      {config_options}
+    </select>
+  </div>
+  <div class="row">
+    <label title="Which image-matching method turns a camera frame into a position fix. faiss = fast nearest-neighbour retrieval over tile embeddings.">Matcher</label>
+    <select id="flight-matcher" title="Image-matching method used to localize each frame.">
+      <option value="template">template</option>
+      <option value="faiss" selected>faiss</option>
+      <option value="patch">patch</option>
+      <option value="lightglue">lightglue</option>
+    </select>
+  </div>
+  <div class="row">
+    <label title="Satellite tile zoom level to match against. 'Config default' uses the zoom baked into the selected dataset.">Tile Zoom</label>
+    <select id="flight-tile-zoom" title="Satellite tile zoom level to match against.">
+      {flight_zoom_options}
+    </select>
+  </div>
+  <div class="row"><label title="Camera frame rate in frames per second. 10 = ten frames every second; 0.1 = one frame every ten seconds. This is FPS directly.">Camera FPS</label><input id="flight-record-hz" type="number" value="10" min="0.05" step="0.5" title="Camera frame rate, in frames per second (FPS). 10 = 10 frames/sec."></div>
+  <div class="row"><label title="Flight altitude above ground in feet. Higher = each camera frame covers more ground (smaller scale).">Altitude ft</label><input id="flight-alt-ft" type="number" value="2400" min="50" step="25" title="Flight altitude above ground, in feet."></div>
+  <div class="row"><label title="Camera field of view in degrees — the angular width the lens sees. Wider FOV = more ground per frame.">FOV deg</label><input id="flight-fov" type="number" value="60" min="10" max="120" step="5" title="Camera field of view, in degrees."></div>
+  <div class="row"><label title="Playback speed multiplier for the simulated flight. 1 = real-time, higher runs the flight faster.">Speed</label><input id="flight-speed" type="number" value="1" min="0" step="0.25" title="Simulation playback speed multiplier (1 = real-time)."></div>
+  <div class="row"><label title="Keep flying until the whole route is completed (instead of stopping after a fixed time).">Until Done</label><input id="flight-until-done" type="checkbox" checked title="Fly the entire route to completion."></div>
 
+  <!-- ===== LOW-RATE localization params (absolute fix + fusion/scheduler) ===== -->
   <details class="section" id="lowfreq-section" open>
-    <summary>Low-Frequency Localization</summary>
+    <summary title="Settings for the low-rate absolute localizer: the satellite-matching fix, its verification, and the fusion/scheduler that coasts between fixes.">Low-Rate Localization</summary>
     <div class="section-body">
-      <div class="row">
-        <label>Dataset</label>
-        <select id="flight-config">
-          {config_options}
-        </select>
-      </div>
-      <div class="row">
-        <label>Matcher</label>
-        <select id="flight-matcher">
-          <option value="template">template</option>
-          <option value="faiss">faiss</option>
-          <option value="patch">patch</option>
-          <option value="lightglue" selected>lightglue</option>
-        </select>
-      </div>
-      <div class="row">
-        <label>Tile Zoom</label>
-        <select id="flight-tile-zoom">
-          {flight_zoom_options}
-        </select>
-      </div>
-      <div class="row"><label>Duration</label><input id="flight-duration" type="number" value="45" min="1" step="1"></div>
-      <div class="row"><label>Camera FPS</label><input id="flight-record-hz" type="number" value="1" min="0.2" step="0.2"></div>
-      <div class="row"><label>Altitude ft</label><input id="flight-alt-ft" type="number" value="2000" min="50" step="25"></div>
-      <div class="row"><label>FOV deg</label><input id="flight-fov" type="number" value="60" min="10" max="120" step="5"></div>
-      <div class="row"><label>Search m</label><input id="flight-search-radius" type="number" value="800" min="0" step="50"></div>
-      <div class="row"><label>Max Search m</label><input id="flight-max-search-radius" type="number" value="3000" min="0" step="50"></div>
-      <div class="row"><label>Top-K</label><input id="flight-top-k" type="number" value="10" min="1" step="1"></div>
-      <div class="row"><label>Speed</label><input id="flight-speed" type="number" value="1" min="0" step="0.25"></div>
-      <div class="row"><label>Until Done</label><input id="flight-until-done" type="checkbox" checked></div>
-      <div class="row"><label>LightGlue Viz</label><input id="flight-lightglue-viz" type="checkbox" checked></div>
-      <div class="row"><label>LightGlue Verify</label><input id="flight-verify" type="checkbox"></div>
-      <div class="live-head" style="color:#00e5ff;">Fusion &amp; scheduler (wired)</div>
-      <div class="row"><label>Use Fusion</label><input id="flight-use-fusion" type="checkbox"></div>
-      <div class="row"><label title="Run the relocalizer ~1/N frames; coast on dead-reckoning between fixes (needs fusion to coast).">Low-rate 1/N</label><input id="flight-low-rate-n" type="number" value="1" min="1" step="1"></div>
-      <div class="row fusion-only"><label title="Mahalanobis chi-square gate width for accepting a low-rate fix.">Gate k</label><input id="flight-fusion-gate-k" type="number" value="3.0" min="0" step="0.5"></div>
-      <div class="row"><label title="Optional: force a relocalization whenever predicted 1-sigma uncertainty exceeds this many metres. Blank = off.">Uncert m</label><input id="flight-low-rate-uncert" type="number" placeholder="off" min="0" step="10"></div>
-      <div class="row"><label title="Force a relocalization on track loss even within the 1/N schedule.">Run on loss</label><input id="flight-low-rate-on-loss" type="checkbox" checked></div>
+      <div class="group-head" title="How the absolute satellite-matching fix is searched and verified.">Low-Rate Params</div>
+      <div class="row"><label title="Radius around the predicted position to search the tile database first (metres). Smaller = faster, but can miss if prediction drifts.">Search m</label><input id="flight-search-radius" type="number" value="800" min="0" step="50" title="Primary search radius around the predicted position, in metres."></div>
+      <div class="row"><label title="Fallback maximum search radius (metres) used when the small search finds nothing.">Max Search m</label><input id="flight-max-search-radius" type="number" value="3000" min="0" step="50" title="Fallback maximum search radius, in metres."></div>
+      <div class="row"><label title="How many candidate tiles the matcher returns and ranks per frame.">Top-K</label><input id="flight-top-k" type="number" value="10" min="1" step="1" title="Number of candidate tiles returned per frame."></div>
+      <div class="row"><label title="Draw the LightGlue keypoint-match overlay on the camera frame (extra compute, useful for debugging matches).">LightGlue Viz</label><input id="flight-lightglue-viz" type="checkbox" checked title="Show the LightGlue keypoint-match overlay."></div>
+      <div class="row"><label title="Use LightGlue geometric verification to reject false matches before accepting a fix.">LightGlue Verify</label><input id="flight-verify" type="checkbox" checked title="Reject false matches with LightGlue geometric verification."></div>
+      <div class="group-head" title="Fusion filter + scheduler: coast on dead-reckoning between fixes and gate bad fixes.">Fusion &amp; Scheduler (wired)</div>
+      <div class="row"><label title="Blend fixes with a Kalman filter so the track coasts smoothly between low-rate fixes instead of jumping.">Use Fusion</label><input id="flight-use-fusion" type="checkbox" title="Smooth the track with a fusion filter between fixes."></div>
+      <div class="row"><label title="Run the relocalizer only every Nth frame and coast on dead-reckoning in between (needs fusion to coast). 1 = relocalize every frame.">Low-rate 1/N</label><input id="flight-low-rate-n" type="number" value="1" min="1" step="1" title="Relocalize once every N frames (1 = every frame)."></div>
+      <div class="row fusion-only"><label title="Mahalanobis chi-square gate width for accepting a low-rate fix. Larger = more permissive.">Gate k</label><input id="flight-fusion-gate-k" type="number" value="3.0" min="0" step="0.5" title="Chi-square gate width for accepting a fix."></div>
+      <div class="row"><label title="Optional: force a relocalization whenever predicted 1-sigma uncertainty exceeds this many metres. Blank = off.">Uncert m</label><input id="flight-low-rate-uncert" type="number" placeholder="off" min="0" step="10" title="Force a relocalization above this uncertainty (metres). Blank = off."></div>
+      <div class="row"><label title="Force a relocalization on track loss even within the 1/N schedule.">Run on loss</label><input id="flight-low-rate-on-loss" type="checkbox" checked title="Force a relocalization when the track is lost."></div>
     </div>
   </details>
 
   <details class="section disabled" id="highfreq-section">
-    <summary>High-Frequency Tracker (scaffold)</summary>
+    <summary title="High-rate visual frame-to-frame tracker. Scaffold only — these controls are greyed out and do nothing until the tracker is wired into the runtime.">High-Rate Tracker (scaffold)</summary>
     <div class="section-body hr-scaffold">
+      <div class="group-head" title="High-rate params: not wired yet.">High-Rate Params</div>
       <div class="scaffold-note">M2 visual frame-to-frame tracker is merged + tested but NOT wired into the runtime yet — these controls do nothing until wiring lands.</div>
-      <div class="row"><label>Use HR</label><input id="hr-use" type="checkbox" disabled></div>
+      <div class="row"><label title="Enable the high-rate frame-to-frame tracker (disabled until wired).">Use HR</label><input id="hr-use" type="checkbox" disabled title="Enable the high-rate frame-to-frame tracker (disabled until wired)."></div>
       <div class="row">
-        <label>HR Backbone</label>
-        <select id="hr-backbone" disabled>
+        <label title="Which fast tracker computes frame-to-frame motion between absolute fixes (disabled until wired).">HR Backbone</label>
+        <select id="hr-backbone" disabled title="High-rate tracker backbone (disabled until wired).">
           <option value="lk">lk-optical-flow</option>
           <option value="orb">orb</option>
           <option value="superpoint">superpoint</option>
         </select>
       </div>
       <div class="row">
-        <label>HR Device</label>
-        <select id="hr-device" disabled>
+        <label title="Compute device for the high-rate tracker (disabled until wired).">HR Device</label>
+        <select id="hr-device" disabled title="High-rate tracker compute device (disabled until wired).">
           <option value="auto">auto</option>
           <option value="cuda">cuda</option>
           <option value="cpu">cpu</option>
         </select>
       </div>
-      <div class="row"><label>HR Target Hz</label><input id="hr-target-hz" type="number" value="30" min="1" step="1" disabled></div>
+      <div class="row"><label title="Target update rate for the high-rate tracker in Hz (disabled until wired).">HR Target Hz</label><input id="hr-target-hz" type="number" value="30" min="1" step="1" disabled title="High-rate tracker target rate in Hz (disabled until wired)."></div>
     </div>
   </details>
 
-  <button class="btn primary" onclick="startTestFlight()">Start</button>
-  <button class="btn quiet" id="flight-pause-btn" onclick="togglePauseTestFlight()" disabled>Pause</button>
-  <button class="btn danger" onclick="stopTestFlight()">Stop</button>
-  <button class="btn quiet" onclick="clearRoute()">Clear</button>
+  <button class="btn primary" onclick="startTestFlight()" title="Start the simulated flight with the settings above.">Start</button>
+  <button class="btn quiet" id="flight-pause-btn" onclick="togglePauseTestFlight()" disabled title="Pause / resume the running flight (Spacebar).">Pause</button>
+  <button class="btn danger" onclick="stopTestFlight()" title="Stop the running flight.">Stop</button>
+  <button class="btn quiet" onclick="clearRoute()" title="Remove the route drawn on the map.">Clear</button>
   <button class="btn quiet" onclick="startRecordAllRoutes()" title="Run every saved route sequentially with this config, one recording each.">Record all routes</button>
+</div>
 
-  <div class="live-metrics" style="margin-top:9px;">
-    <div class="live-head">Live Metrics</div>
-    <div class="metric">Status: <b id="flight-status">idle</b> <span id="flight-fused-pill" class="pill raw" style="display:none;">raw</span></div>
-    <div class="metric">Frame: <b id="flight-frame">-</b></div>
-    <div class="metric">Tile zoom: <b id="flight-zoom">-</b></div>
-    <div class="metric">Schedule: <b id="flight-schedule">-</b></div>
-    <div class="metric">Uncertainty: <b id="flight-uncert">-</b></div>
-    <div class="metric">Localization FPS: <b id="flight-fps">-</b></div>
-    <div class="metric">Matches / inliers: <b id="flight-match-inl">-</b></div>
-    <div class="metric">Query KP: <b id="flight-qkp">-</b></div>
-    <div class="metric">Candidates / top-1 score: <b id="flight-cand">-</b></div>
-    <div class="metric">Error: <b id="flight-error">-</b></div>
-    <div class="metric">Mean: <b id="flight-mean">-</b></div>
-    <div class="metric">CEP50: <b id="flight-cep50">-</b></div>
-    <div class="metric">CEP90: <b id="flight-cep90">-</b></div>
-    <div class="live-head">Summary</div>
-    <div class="metric">Valid / held / skipped: <b id="flight-vhs">0 / 0 / 0</b></div>
-    <div class="metric">False-lock (&gt;200m): <b id="flight-fl">0</b></div>
-  </div>
+<!-- Live Metrics is now its OWN draggable / collapsible panel (split out of the
+     flight panel) but is populated by the same live flight data. -->
+<div id="live-metrics-panel" class="panel">
+  <h3>Live Metrics</h3>
+  <div class="metric">Status: <b id="flight-status">idle</b> <span id="flight-fused-pill" class="pill raw" style="display:none;">raw</span></div>
+  <div class="metric">Frame: <b id="flight-frame">-</b></div>
+  <div class="metric">Tile zoom: <b id="flight-zoom">-</b></div>
+  <div class="metric">Schedule: <b id="flight-schedule">-</b></div>
+  <div class="metric">Uncertainty: <b id="flight-uncert">-</b></div>
+  <div class="metric">Localization FPS: <b id="flight-fps">-</b></div>
+  <div class="metric">Matches / inliers: <b id="flight-match-inl">-</b></div>
+  <div class="metric">Query KP: <b id="flight-qkp">-</b></div>
+  <div class="metric">Candidates / top-1 score: <b id="flight-cand">-</b></div>
+  <div class="metric">Error: <b id="flight-error">-</b></div>
+  <div class="metric">Mean: <b id="flight-mean">-</b></div>
+  <div class="metric">CEP50: <b id="flight-cep50">-</b></div>
+  <div class="metric">CEP90: <b id="flight-cep90">-</b></div>
+  <div class="live-head">Summary</div>
+  <div class="metric">Valid / held / skipped: <b id="flight-vhs">0 / 0 / 0</b></div>
+  <div class="metric">False-lock (&gt;200m): <b id="flight-fl">0</b></div>
 </div>
 
 <div id="error-graph-panel" class="panel collapsed">
@@ -3902,12 +4032,13 @@ var flightLastPlotFrame = -1;
 map.on(L.Draw.Event.CREATED, function(e) {{
   if (e.layerType === 'polyline') {{
     setRoute(e.layer);
+    persistActiveRoute('');  // hand-drawn route (no saved name)
   }}
 }});
 
 map.on(L.Draw.Event.EDITED, function(e) {{
   e.layers.eachLayer(function(layer) {{
-    if (layer === routeLayer) updateRoutePoints();
+    if (layer === routeLayer) {{ updateRoutePoints(); persistActiveRoute(); }}
   }});
 }});
 
@@ -3960,15 +4091,57 @@ function loadSelectedRoute() {{
   var route = routeByName(document.getElementById('route-select').value);
   if (!route) return;
   setRouteFromPoints(route.points, true);
+  persistActiveRoute(route.name);
   document.getElementById('route-save-status').textContent = 'Loaded ' + route.name;
 }}
 
+// Default route is "sweep-1" (C2); fall back to the auto Default Line, then
+// whatever exists. Only drawn on the very first open with nothing persisted.
 function loadDefaultRoute() {{
-  var route = routeByName('Default Line') || savedRoutes[0];
+  var route = routeByName('sweep-1') || routeByName('Default Line') || savedRoutes[0];
   if (route) {{
     document.getElementById('route-select').value = route.name;
     setRouteFromPoints(route.points, true);
+    persistActiveRoute(route.name);
   }}
+}}
+
+// ---- Route persistence across page navigation (C9) ----
+// We remember the active route (name + actual polyline points) in localStorage
+// so navigating away and back restores it instead of resetting to the default.
+var ACTIVE_ROUTE_KEY = 'atlasActiveRoute';
+
+function persistActiveRoute(name) {{
+  try {{
+    localStorage.setItem(ACTIVE_ROUTE_KEY, JSON.stringify({{
+      name: name || (document.getElementById('route-select').value || ''),
+      points: routePoints
+    }}));
+  }} catch (e) {{}}
+}}
+
+function loadPersistedActiveRoute() {{
+  try {{
+    var raw = localStorage.getItem(ACTIVE_ROUTE_KEY);
+    if (!raw) return false;
+    var saved = JSON.parse(raw);
+    if (!saved || !saved.points || saved.points.length < 2) return false;
+    if (saved.name) {{
+      var sel = document.getElementById('route-select');
+      // Select the matching option if it still exists in the library.
+      if (Array.prototype.some.call(sel.options, function(o) {{ return o.value === saved.name; }})) {{
+        sel.value = saved.name;
+      }}
+    }}
+    setRouteFromPoints(saved.points, true);
+    return true;
+  }} catch (e) {{ return false; }}
+}}
+
+// Restore the active route if one was persisted; otherwise draw the default
+// (sweep-1) — but only on the very first open with nothing persisted yet.
+function restoreOrDefaultRoute() {{
+  if (!loadPersistedActiveRoute()) loadDefaultRoute();
 }}
 
 function loadRoutesFromServer(loadDefault) {{
@@ -3977,7 +4150,7 @@ function loadRoutesFromServer(loadDefault) {{
     .then(function(data) {{
       savedRoutes = data.routes || [];
       refreshRouteSelect();
-      if (loadDefault && routePoints.length < 2) loadDefaultRoute();
+      if (loadDefault && routePoints.length < 2) restoreOrDefaultRoute();
     }});
 }}
 
@@ -4064,6 +4237,7 @@ function clearRoute() {{
   routeLayer = null;
   routePoints = [];
   document.getElementById('route-count').textContent = '0 points';
+  try {{ localStorage.removeItem(ACTIVE_ROUTE_KEY); }} catch (e) {{}}
   clearFlightOverlay();
 }}
 
@@ -4091,14 +4265,21 @@ function clearFlightOverlay() {{
 
 function buildFlightPayload() {{
   var uncertRaw = document.getElementById('flight-low-rate-uncert').value;
+  // Camera FPS means FPS directly. The runner derives a "record every Nth sim
+  // step" from record_every_n = max(1, int(1/(dt*record_hz))). To make the
+  // effective FPS == the entered value for ANY value (incl. >10 and <1) we send
+  // dt = 1/FPS and record_hz = FPS, so dt*record_hz = 1 => record_every_n = 1
+  // => one recorded frame per sim step => effective FPS = 1/dt = entered FPS.
+  var fps = Number(document.getElementById('flight-record-hz').value);
+  if (!(fps > 0)) fps = 10;  // guard against blank / zero
   var payload = {{
     config: document.getElementById('flight-config').value,
     matcher: document.getElementById('flight-matcher').value,
     tile_zoom: document.getElementById('flight-tile-zoom').value
       ? Number(document.getElementById('flight-tile-zoom').value)
       : null,
-    duration_s: Number(document.getElementById('flight-duration').value),
-    record_hz: Number(document.getElementById('flight-record-hz').value),
+    dt: 1.0 / fps,
+    record_hz: fps,
     alt_ft: Number(document.getElementById('flight-alt-ft').value),
     fov_deg: Number(document.getElementById('flight-fov').value),
     search_radius_m: Number(document.getElementById('flight-search-radius').value),
@@ -4157,6 +4338,7 @@ function startTestFlight() {{
   var payload = buildFlightPayload();
   payload.route = routePoints;
   payload.route_name = document.getElementById('route-select').value || 'route';
+  persistActiveRoute();  // keep this route active across page navigation (C9)
   postFlightStart(payload);
 }}
 
@@ -4925,7 +5107,7 @@ document.getElementById('flight-use-fusion').addEventListener('change', syncFusi
 setupCollapsiblePanels();
 refreshRouteSelect();
 refreshTileZoomOptions(true);
-loadDefaultRoute();
+restoreOrDefaultRoute();  // restore persisted route, else draw default sweep-1
 syncFusionControls();
 
 // Keep Atlas synchronized even when a test flight is started externally.
