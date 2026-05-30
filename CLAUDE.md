@@ -10,7 +10,7 @@ The eventual goal is to replace or supplement GPS in the autopilot stack (PX4/Ar
 
 ## Architecture Decisions Made
 
-- **Feature extraction backbone:** DINOv2 (ViT, self-supervised). DINOv2 is a feature extractor only — pose estimation and localization are handled by downstream geometric/matching modules consuming its patch-level feature maps.
+- **Feature extraction backbone:** DINOv3 (ViT-L/16, SAT-493M satellite-pretrained) is the current standard for both the low_rate VLAD descriptor path and the high_rate patch-correlation tracker (`DINOv3PatchExtractor` / `DINOv3VladExtractor` in `vns/features/dinov3_extractor.py`). DINOv2 (`vns/features/patch_extractor.py`) was the initial backbone and is still selectable for comparison. The backbone is a feature extractor only — pose estimation and localization are handled by downstream geometric/matching modules consuming its patch-level feature maps.
 - **Matching frontend:** aero-vloc (`prime-slam/aero-vloc`) — Python framework benchmarking SALAD/SelaVPR/AnyLoc on aerial imagery as the DINOv2-based place recognition layer.
 - **Fusion (prototype):** filterpy for Kalman fusion during prototyping.
 - **Fusion (design reference):** Ninjtheturtle's ESKF (`Ninjtheturtle/Sensor-Fusion-State-Estimator`) — C++17, 15-state Error-State Kalman Filter, RK4 integration, Mahalanobis χ² gating, Joseph form covariance. Use this architecture as the blueprint when porting to production.
