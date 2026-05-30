@@ -27,9 +27,12 @@ from urllib.parse import urlparse, parse_qs
 
 ATLAS_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = ATLAS_ROOT.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ATLAS_ROOT))
 sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(SCRIPTS_DIR))
 
+from test_runner_session import TestRunnerSession
 from atlas.tiles.downloader import download_tiles
 from atlas.tiles.database import TileDatabase
 from atlas.tiles.utils import tile_count_for_bbox, meters_per_pixel
@@ -661,6 +664,7 @@ def backend_status() -> dict:
 
 
 test_flight_session = AtlasTestFlightSession()
+test_runner_session = TestRunnerSession()
 
 
 def load_route_library(path: Path | str | None = None) -> dict:
@@ -1323,7 +1327,7 @@ def make_backend_html() -> str:
 <body>
 <header>
   <h1>Atlas Backend Monitor</h1>
-  <div><span id="refresh-state">refreshing</span> · <a href="/">map</a></div>
+  <div><span id="refresh-state">refreshing</span> · <a href="/">map</a> · <a href="/tests">tests</a></div>
 </header>
 <main>
   <div>
@@ -1426,6 +1430,313 @@ function poll() {
 
 poll();
 setInterval(poll, 1000);
+</script>
+</body>
+</html>"""
+
+
+def make_tests_html() -> str:
+    """Atlas Test Dashboard: 'Run All Tests' page with per-module result cards."""
+    return """<!DOCTYPE html>
+<html>
+<head>
+<title>Atlas Test Dashboard</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #070b10; color: #d7e3ea;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+  }
+  header {
+    height: 48px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; border-bottom: 1px solid #16303d; background: #0b141b;
+  }
+  header h1 { margin: 0; font-size: 16px; color: #00e5ff; }
+  header a { color: #8bc34a; text-decoration: none; }
+  main { padding: 12px; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 10px 12px; border: 1px solid #16303d; background: #0b1117;
+    border-radius: 6px; margin-bottom: 12px;
+  }
+  button {
+    font: inherit; cursor: pointer; padding: 7px 13px; border-radius: 5px;
+    border: 1px solid #2e7d32; background: #0d1f12; color: #8bc34a;
+  }
+  button:hover { background: #123018; }
+  button.secondary { border-color: #344b57; color: #d7e3ea; background: #0d1820; }
+  button.secondary:hover { background: #122430; }
+  button.danger { border-color: #8b2b2b; color: #ff6e6e; background: #1c0e0e; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .chip {
+    display: inline-block; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid #344b57; color: #bbb; font-size: 12px;
+  }
+  .chip.ok { border-color: #2e7d32; color: #8bc34a; }
+  .chip.no { border-color: #8a6d1b; color: #ffd54f; }
+  .summary { margin-left: auto; color: #8ea0aa; }
+  .summary b { color: #fff; }
+  .summary .pass { color: #8bc34a; }
+  .summary .fail { color: #ff6e6e; }
+  .summary .skip { color: #ffd54f; }
+  #progress-wrap { padding: 0 2px 12px 2px; }
+  #phase { color: #8ea0aa; margin-bottom: 6px; }
+  #phase b { color: #00e5ff; }
+  .bar {
+    height: 6px; border-radius: 3px; background: #102029; overflow: hidden;
+    position: relative; display: none;
+  }
+  .bar.active { display: block; }
+  .bar::after {
+    content: ''; position: absolute; left: -40%; top: 0; height: 100%; width: 40%;
+    background: linear-gradient(90deg, transparent, #00e5ff, transparent);
+    animation: slide 1.1s linear infinite;
+  }
+  @keyframes slide { from { left: -40%; } to { left: 100%; } }
+  #grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 10px;
+  }
+  .card {
+    border: 1px solid #16303d; border-left-width: 4px; background: #0b1117;
+    border-radius: 6px; overflow: hidden;
+  }
+  .card.green { border-left-color: #2e7d32; }
+  .card.red { border-left-color: #8b2b2b; }
+  .card.yellow { border-left-color: #8a6d1b; }
+  .card.gray { border-left-color: #555; }
+  .card h3 {
+    margin: 0; padding: 8px 11px; font-size: 13px; color: #d7e3ea;
+    border-bottom: 1px solid #142631; background: #0d1820;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .dot {
+    display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+    margin-right: 7px; vertical-align: middle;
+  }
+  .green .dot { background: #8bc34a; }
+  .red .dot { background: #ff6e6e; }
+  .yellow .dot { background: #ffd54f; }
+  .gray .dot { background: #888; }
+  .counts { font-size: 12px; color: #8ea0aa; }
+  .counts .p { color: #8bc34a; }
+  .counts .f { color: #ff6e6e; }
+  .counts .s { color: #ffd54f; }
+  .card .body { padding: 8px 11px; }
+  .kv { color: #8ea0aa; margin: 2px 0; overflow-wrap: anywhere; }
+  .kv b { color: #cfe1e8; }
+  .values { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px 0; }
+  .vtag {
+    background: #0d1f12; border: 1px solid #1d3a22; color: #a5d6a7;
+    border-radius: 4px; padding: 2px 6px; font-size: 11px;
+  }
+  .trace {
+    margin: 6px 0 0 0; padding: 7px 8px; background: #160a0a; color: #ffb4b4;
+    border: 1px solid #3a1414; border-radius: 4px; white-space: pre-wrap;
+    overflow-wrap: anywhere; font-size: 11px; max-height: 240px; overflow-y: auto;
+  }
+  .skipline { color: #ffd54f; font-size: 11px; margin: 3px 0; overflow-wrap: anywhere; }
+  .fname { color: #ff8a8a; font-size: 11px; margin-top: 6px; }
+  section.logs {
+    margin-top: 14px; border: 1px solid #16303d; background: #0b1117; border-radius: 6px;
+    overflow: hidden;
+  }
+  section.logs h2 {
+    margin: 0; padding: 9px 11px; font-size: 13px; color: #00e5ff;
+    border-bottom: 1px solid #16303d; background: #0d1820;
+  }
+  #logs {
+    height: 280px; overflow-y: auto; background: #060a0e; padding: 8px 10px;
+    font-size: 12px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .empty { color: #5a6b74; padding: 24px; text-align: center; }
+  @media (max-width: 700px) {
+    #grid { grid-template-columns: 1fr; }
+    .summary { margin-left: 0; width: 100%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Atlas Test Dashboard</h1>
+  <div><span id="refresh-state">idle</span> &middot; <a href="/">map</a> &middot; <a href="/backend">backend</a></div>
+</header>
+<main>
+  <div class="toolbar">
+    <button id="btn-all" onclick="runTests('all')">Run All Tests</button>
+    <button id="btn-fast" class="secondary" onclick="runTests('fast')">Run Fast</button>
+    <button id="btn-sitl" class="secondary" onclick="runTests('sitl')">Run SITL only</button>
+    <button id="btn-stop" class="danger" onclick="stopTests()" disabled>Stop</button>
+    <span id="sitl-chip" class="chip">SITL: checking</span>
+    <span class="summary" id="summary">no run yet</span>
+  </div>
+
+  <div id="progress-wrap">
+    <div id="phase">Phase: <b>idle</b></div>
+    <div id="bar" class="bar"></div>
+  </div>
+
+  <div id="grid"><div class="empty">No results yet. Click "Run All Tests" to start.</div></div>
+
+  <section class="logs">
+    <h2>Live log</h2>
+    <div id="logs">waiting</div>
+  </section>
+</main>
+<script>
+var POLL_MS = 750;
+var pollTimer = null;
+
+function fmtVal(v) {
+  if (v === true) return 'yes';
+  if (v === false) return 'no';
+  if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(3);
+  return String(v);
+}
+
+function esc(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function runTests(mode) {
+  setButtons(true);
+  fetch('/api/tests/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: mode })
+  }).then(function(r) { return r.json(); })
+    .then(function(data) {
+      if (data.error) { alert(data.error); setButtons(false); return; }
+      document.getElementById('grid').innerHTML =
+        '<div class="empty">Running ' + esc(mode) + ' suite&hellip;</div>';
+      startPolling();
+    })
+    .catch(function(err) { alert('start failed: ' + err); setButtons(false); });
+}
+
+function stopTests() {
+  fetch('/api/tests/stop', { method: 'POST' })
+    .then(function() { poll(); });
+}
+
+function setButtons(running) {
+  document.getElementById('btn-all').disabled = running;
+  document.getElementById('btn-fast').disabled = running;
+  document.getElementById('btn-sitl').disabled = running;
+  document.getElementById('btn-stop').disabled = !running;
+}
+
+function startPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  poll();
+  pollTimer = setInterval(poll, POLL_MS);
+}
+
+function renderCard(card) {
+  var color = card.color || 'gray';
+  var counts = '<span class="counts">' +
+    '<span class="p">' + card.passed + ' pass</span> &middot; ' +
+    '<span class="f">' + card.failed + ' fail</span> &middot; ' +
+    '<span class="s">' + card.skipped + ' skip</span></span>';
+  var html = '<div class="card ' + color + '"><h3><span><span class="dot"></span>' +
+    esc(card.module) + '</span>' + counts + '</h3><div class="body">';
+
+  var vkeys = Object.keys(card.values || {});
+  if (vkeys.length) {
+    html += '<div class="values">';
+    vkeys.forEach(function(k) {
+      html += '<span class="vtag">' + esc(k) + ' = ' + esc(fmtVal(card.values[k])) + '</span>';
+    });
+    html += '</div>';
+  }
+
+  (card.failures || []).forEach(function(f) {
+    html += '<div class="fname">' + esc(f.test) + '</div>';
+    if (f.message) html += '<div class="kv"><b>' + esc(f.message) + '</b></div>';
+    if (f.traceback) html += '<pre class="trace">' + esc(f.traceback) + '</pre>';
+  });
+
+  (card.skips || []).forEach(function(s) {
+    html += '<div class="skipline">SKIP ' + esc(s.test) +
+      (s.reason ? ' &mdash; ' + esc(s.reason) : '') + '</div>';
+  });
+
+  if (!vkeys.length && !(card.failures || []).length && !(card.skips || []).length) {
+    html += '<div class="kv">' + (card.passed ? 'all passing' : 'no detail') + '</div>';
+  }
+
+  html += '</div></div>';
+  return html;
+}
+
+function update(data) {
+  var s = data.summary || {};
+  document.getElementById('summary').innerHTML =
+    'status <b>' + esc(data.status) + '</b> &middot; ' +
+    '<span class="pass">' + (s.passed || 0) + ' passed</span> &middot; ' +
+    '<span class="fail">' + (s.failed || 0) + ' failed</span> &middot; ' +
+    '<span class="skip">' + (s.skipped || 0) + ' skipped</span> &middot; ' +
+    (s.elapsed || 0) + 's';
+
+  document.getElementById('phase').innerHTML = 'Phase: <b>' + esc(data.phase || '-') + '</b>' +
+    (data.error ? ' &middot; <span style="color:#ff6e6e">' + esc(data.error) + '</span>' : '');
+
+  var running = data.status === 'running';
+  var bar = document.getElementById('bar');
+  if (running) bar.classList.add('active'); else bar.classList.remove('active');
+  setButtons(running);
+
+  var grid = document.getElementById('grid');
+  var modules = data.modules || [];
+  if (modules.length) {
+    grid.innerHTML = modules.map(renderCard).join('');
+  } else if (!running) {
+    grid.innerHTML = '<div class="empty">No results yet. Click "Run All Tests" to start.</div>';
+  }
+
+  var logs = document.getElementById('logs');
+  logs.textContent = (data.logs || []).join('\\n') || 'waiting';
+  logs.scrollTop = logs.scrollHeight;
+
+  if (!running && pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  document.getElementById('refresh-state').textContent = new Date().toLocaleTimeString();
+}
+
+function poll() {
+  fetch('/api/tests/progress')
+    .then(function(r) { return r.json(); })
+    .then(update)
+    .catch(function(err) {
+      document.getElementById('refresh-state').textContent = 'error: ' + err;
+    });
+}
+
+function loadSitl() {
+  fetch('/api/tests/sitl-status')
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      var chip = document.getElementById('sitl-chip');
+      chip.textContent = 'SITL: ' + (d.available ? 'available' : 'unavailable');
+      chip.title = d.reason || '';
+      chip.className = 'chip ' + (d.available ? 'ok' : 'no');
+      document.getElementById('btn-sitl').disabled = !d.available;
+    })
+    .catch(function() {});
+}
+
+loadSitl();
+poll();
+// If a run is already in flight when the page loads, keep polling live.
+fetch('/api/tests/progress').then(function(r){return r.json();}).then(function(d){
+  if (d.status === 'running') startPolling();
+});
 </script>
 </body>
 </html>"""
@@ -1690,7 +2001,7 @@ def make_html(db_path: str) -> str:
   <div class="stat" style="margin-top:8px; color:#f80;">
     Draw a rectangle on the map to<br>download new tiles for that area.
   </div>
-  <div class="stat" style="margin-top:8px;"><a href="/backend" target="_blank">Backend Monitor</a></div>
+  <div class="stat" style="margin-top:8px;"><a href="/backend" target="_blank">Backend Monitor</a> · <a href="/tests" target="_blank">Test Dashboard</a></div>
 </div>
 
 <div id="download-panel" class="panel">
@@ -3271,6 +3582,22 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
             self._json_response(tile_zooms_response())
             return
 
+        if parsed.path == "/tests":
+            html = make_tests_html()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode())
+            return
+
+        if parsed.path == "/api/tests/progress":
+            self._json_response(test_runner_session.progress())
+            return
+
+        if parsed.path == "/api/tests/sitl-status":
+            self._json_response(test_runner_session.sitl_status())
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -3331,6 +3658,16 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
                 return
             deleted = delete_named_route(name)
             self._json_response({"ok": True, "deleted": deleted, "routes": routes_response()["routes"]})
+            return
+
+        if parsed.path == "/api/tests/run":
+            data, code = test_runner_session.start(self._read_json_body())
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/tests/stop":
+            data, code = test_runner_session.stop()
+            self._json_response(data, code)
             return
 
         self.send_response(404)

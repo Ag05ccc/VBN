@@ -342,6 +342,18 @@ def test_high_rate_route_replay(build_extractor, backbone):
     print(f"signed drift     : {signed_drift:.1f} m  ({drift_frac_signed*100:.1f}% of true)")
     print(f"per-frame mag CEP: CEP50={cep50:.2f} m  CEP90={cep90:.2f} m")
     print(f"artifact         : {artifact.resolve()}")
+    # Machine-readable marker for the Atlas Test Dashboard value extractor.
+    print("VNS_RESULT " + json.dumps({
+        "backbone": str(backbone),
+        "poses": len(poses),
+        "rendered": int(rendered),
+        "accepted": int(accepted),
+        "route_length_m": round(float(route_len_m), 1),
+        "signed_drift_m": round(float(signed_drift), 1),
+        "drift_frac_signed": round(float(drift_frac_signed), 4),
+        "cep50": round(float(cep50), 2),
+        "cep90": round(float(cep90), 2),
+    }))
     print("=========================================================\n")
 
     # --- assertions (SIGNED; North-sign fix landed) ------------------------

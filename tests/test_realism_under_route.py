@@ -64,6 +64,7 @@ ladder, where an ACTIVE motion blur monotonically drives success 6/6 -> 3/6 ->
 from __future__ import annotations
 
 import functools
+import json
 import math
 
 import numpy as np
@@ -289,6 +290,23 @@ def _print_comparison(baseline: dict, realistic: dict, stress_ladder: list) -> N
               f"{_fmt(s['mean_error_m'], '{:.2f}'):>12}"
               f"{_fmt(s['mean_confidence'], '{:.3f}'):>11}")
     print("(documents the collapse boundary on this fragile procedural fixture)\n")
+
+    # Machine-readable marker for the Atlas Test Dashboard value extractor.
+    print("VNS_RESULT " + json.dumps({
+        "baseline_success_fraction": round(float(baseline["success_fraction"]), 3),
+        "realistic_success_fraction": round(float(realistic["success_fraction"]), 3),
+        "success_fraction": round(float(realistic["success_fraction"]), 3),
+        "baseline_n_accepted": int(baseline["n_accepted"]),
+        "realistic_n_accepted": int(realistic["n_accepted"]),
+        "realistic_mean_error_m": (
+            round(float(realistic["mean_error_m"]), 2)
+            if realistic["mean_error_m"] is not None else None
+        ),
+        "realistic_mean_confidence": (
+            round(float(realistic["mean_confidence"]), 3)
+            if realistic["mean_confidence"] is not None else None
+        ),
+    }))
 
 
 @pytest.fixture(scope="module")

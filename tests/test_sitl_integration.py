@@ -23,6 +23,7 @@ and report a plausible global position, so the RECEIVE test polls for up to
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import shutil
@@ -292,6 +293,14 @@ def test_receive_decodes_navstate_and_imu_through_router(sitl):
             f"[SITL RECEIVE] router delivered: nav={len(nav_states)} imu={len(imu_samples)} "
             f"receiver decoded_count={rx.received_count}"
         )
+        # Machine-readable marker for the Atlas Test Dashboard value extractor.
+        print("VNS_RESULT " + json.dumps({
+            "sitl_receive": True,
+            "nav_states": len(nav_states),
+            "imu_samples": len(imu_samples),
+            "decoded_count": int(rx.received_count),
+            "accel_mag": round(float(accel_mag), 3),
+        }))
     finally:
         rx.close()
 
@@ -338,6 +347,14 @@ def test_send_gps_input_on_the_wire(sitl):
             f"lon_e7={packet['lon']} fix_type={packet['fix_type']} "
             f"sent_count={adapter.sent_count}"
         )
+        # Machine-readable marker for the Atlas Test Dashboard value extractor.
+        print("VNS_RESULT " + json.dumps({
+            "sitl_send": True,
+            "lat_e7": int(packet["lat"]),
+            "lon_e7": int(packet["lon"]),
+            "fix_type": int(packet["fix_type"]),
+            "sent_count": int(adapter.sent_count),
+        }))
     finally:
         adapter.disconnect()
 
