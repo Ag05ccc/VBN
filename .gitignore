@@ -23,6 +23,9 @@ Atlas/data/
 # ─── Generated visual outputs ───────────────────────────────────────
 results/
 
+# ─── Atlas test-flight frame recordings (regenerated per run) ───────
+Atlas/recordings/
+
 # ─── Reference PDFs (binary, not source) ────────────────────────────
 *.pdf
 

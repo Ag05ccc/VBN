@@ -213,6 +213,12 @@ class AtlasTestFlightSession:
                 "lightglue_window_every_n": max(1, int(payload.get("lightglue_window_every_n", 1))),
                 "lightglue_window_wait_ms": max(1, int(payload.get("lightglue_window_wait_ms", 50))),
                 "route_until_complete": bool(payload.get("route_until_complete", False)),
+                # Wired low-rate scheduler + fusion (consumed by iter_events).
+                "use_fusion": bool(payload.get("use_fusion", False)),
+                "low_rate_every_n": max(1, int(payload.get("low_rate_every_n", 1) or 1)),
+                "fusion_gate_k": float(payload.get("fusion_gate_k", 3.0)),
+                "low_rate_uncertainty_m": _parse_optional_float(payload.get("low_rate_uncertainty_m")),
+                "low_rate_run_on_loss": bool(payload.get("low_rate_run_on_loss", True)),
                 "route_points": len(route),
             }
             self.modules = {
@@ -248,6 +254,11 @@ class AtlasTestFlightSession:
                 lightglue_window_every_n=self.config["lightglue_window_every_n"],
                 lightglue_window_wait_ms=self.config["lightglue_window_wait_ms"],
                 route_until_complete=self.config["route_until_complete"],
+                use_fusion=self.config["use_fusion"],
+                low_rate_every_n=self.config["low_rate_every_n"],
+                fusion_gate_k=self.config["fusion_gate_k"],
+                low_rate_uncertainty_m=self.config["low_rate_uncertainty_m"],
+                low_rate_run_on_loss=self.config["low_rate_run_on_loss"],
                 no_gate=bool(payload.get("no_gate", True)),
                 use_gpu=bool(payload.get("use_gpu", False)),
             )
@@ -465,6 +476,15 @@ def _parse_optional_int(value) -> int | None:
         return None
 
 
+def _parse_optional_float(value) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _route_config_aoi_error(
     config_name: str,
     route: list[tuple[float, float]],
@@ -612,6 +632,82 @@ def tile_zooms_response(path: Path | str = DB_PATH) -> dict:
             for zoom, info in sorted(by_zoom.items())
         ]
     }
+
+
+def remove_tiles_response(payload: dict) -> tuple[dict, int]:
+    """Delete already-downloaded tiles for one explicit region/zoom.
+
+    Destructive: requires an explicit zoom + a bounding box AND confirm=true so a
+    stray empty payload can never wipe the whole DB. Deletes matching rows from
+    the tile DB and removes the backing image files on disk.
+    """
+    if not bool(payload.get("confirm", False)):
+        return {"error": "Tile removal requires confirm=true."}, 400
+
+    zoom = _parse_optional_int(payload.get("zoom"))
+    if zoom is None:
+        return {"error": "An explicit zoom is required for tile removal."}, 400
+
+    try:
+        lat_min = float(payload["lat_min"])
+        lat_max = float(payload["lat_max"])
+        lon_min = float(payload["lon_min"])
+        lon_max = float(payload["lon_max"])
+    except (KeyError, TypeError, ValueError):
+        return {
+            "error": "An explicit bounding box (lat_min/lat_max/lon_min/lon_max) is required.",
+        }, 400
+
+    if lat_min > lat_max:
+        lat_min, lat_max = lat_max, lat_min
+    if lon_min > lon_max:
+        lon_min, lon_max = lon_max, lon_min
+
+    if not DB_PATH.exists():
+        return {"error": "Tile DB does not exist."}, 404
+
+    try:
+        conn = sqlite3.connect(str(DB_PATH))
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, image_path FROM tiles WHERE zoom=? AND "
+            "lat_center BETWEEN ? AND ? AND lon_center BETWEEN ? AND ?",
+            (zoom, lat_min, lat_max, lon_min, lon_max),
+        ).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        files_removed = 0
+        for r in rows:
+            for candidate in (
+                Path(r["image_path"]),
+                REPO_ROOT / r["image_path"],
+                PROJECT_ROOT / r["image_path"],
+            ):
+                try:
+                    if candidate.exists():
+                        candidate.unlink()
+                        files_removed += 1
+                        break
+                except OSError:
+                    pass
+        if ids:
+            conn.executemany("DELETE FROM tiles WHERE id=?", [(i,) for i in ids])
+            conn.commit()
+        total_in_db = conn.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+        conn.close()
+    except sqlite3.Error as exc:
+        return {"error": f"Tile removal failed: {exc}"}, 500
+
+    logger.info(
+        "API tile remove: z%d [%.3f,%.3f]x[%.3f,%.3f] -> %d rows, %d files",
+        zoom, lat_min, lat_max, lon_min, lon_max, len(ids), files_removed,
+    )
+    return {
+        "ok": True,
+        "removed_tiles": len(ids),
+        "removed_files": files_removed,
+        "zoom": zoom,
+        "total_in_db": int(total_in_db),
+    }, 200
 
 
 def low_rate_query_response(payload: dict) -> tuple[dict, int]:
@@ -915,10 +1011,11 @@ def _nav_bar_html(active: str) -> str:
     Returns a self-contained horizontal nav strip (inline styles only, so it is
     safe to embed in f-strings, .format() and .replace() templates alike). The
     link whose key matches ``active`` is highlighted. ``active`` values:
-    "map", "tests", "backend" (or "" / unknown for no highlight).
+    "map", "dataset", "tests", "backend" (or "" / unknown for no highlight).
     """
     links = (
         ("map", "/", "Map"),
+        ("dataset", "/dataset", "Dataset"),
         ("tests", "/tests", "Test Dashboard"),
         ("backend", "/backend", "Backend Monitor"),
     )
@@ -1789,6 +1886,560 @@ fetch('/api/tests/progress').then(function(r){return r.json();}).then(function(d
 </html>""").replace("__NAV__", _nav_bar_html("tests"))
 
 
+def make_dataset_html(db_path: str) -> str:
+    """Dataset page: download new tiles, inspect coverage, remove tiles.
+
+    Owns the data/map controls that used to live on the Map page (#info,
+    #download-panel, #download-progress, #download-status, #regions) plus a
+    destructive tile-removal control guarded by an explicit selection + confirm.
+    """
+    by_zoom = get_tile_bounds(db_path)
+    if not by_zoom:
+        center_lat, center_lon, total = 20, 0, 0
+        regions = []
+        min_tile_zoom, max_tile_zoom = 1, 19
+    else:
+        all_lats, all_lons = [], []
+        for info in by_zoom.values():
+            all_lats.extend([info["lat_min"], info["lat_max"]])
+            all_lons.extend([info["lon_min"], info["lon_max"]])
+        center_lat = sum(all_lats) / len(all_lats)
+        center_lon = sum(all_lons) / len(all_lons)
+        total = sum(len(info["tiles"]) for info in by_zoom.values())
+        regions = cluster_regions(by_zoom)
+        min_tile_zoom = min(by_zoom.keys())
+        max_tile_zoom = max(by_zoom.keys())
+
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<title>VNS Dataset — {total:,} tiles</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
+<style>
+  body {{ margin: 0; padding: 0; font-family: monospace; }}
+  #map {{ position: absolute; top: 34px; left: 0; right: 0; bottom: 0; }}
+
+  .panel {{
+    position: absolute; z-index: 1000;
+    background: rgba(0,0,0,0.88); color: #ddd; padding: 12px 16px;
+    border-radius: 8px; font-size: 12px; border: 1px solid #555;
+  }}
+
+  #info {{ top: 78px; right: 10px; max-width: 280px; }}
+  #info h3 {{ margin: 0 0 8px 0; color: #0f0; font-size: 15px; }}
+  #info .stat {{ color: #aaa; margin: 2px 0; }}
+  #info .stat b {{ color: #fff; }}
+  #info a {{ color: #00e5ff; text-decoration: none; }}
+
+  #regions {{ bottom: 10px; left: 10px; max-height: 200px; overflow-y: auto; }}
+  #regions button {{
+    display: block; width: 100%; text-align: left; margin: 2px 0;
+    background: #222; color: #0f0; border: 1px solid #444;
+    padding: 4px 8px; cursor: pointer; font-family: monospace; font-size: 11px;
+    border-radius: 3px;
+  }}
+  #regions button:hover {{ background: #333; border-color: #0f0; }}
+
+  #download-panel {{
+    top: 78px; left: 50%; transform: translateX(-50%);
+    display: none; text-align: center; min-width: 400px;
+    border-color: #f80;
+  }}
+  #download-panel h3 {{ margin: 0 0 10px 0; color: #f80; }}
+  #download-panel .row {{ margin: 4px 0; text-align: left; }}
+  #download-panel label {{ color: #aaa; display: inline-block; width: 100px; }}
+  #download-panel select, #download-panel input {{
+    background: #222; color: #fff; border: 1px solid #555;
+    padding: 3px 6px; font-family: monospace; border-radius: 3px;
+  }}
+  #download-panel .btn {{
+    margin: 8px 4px 0; padding: 6px 20px; border: none; border-radius: 4px;
+    cursor: pointer; font-family: monospace; font-size: 13px; font-weight: bold;
+  }}
+  .btn-download {{ background: #0a0; color: #000; }}
+  .btn-download:hover {{ background: #0c0; }}
+  .btn-cancel {{ background: #555; color: #fff; }}
+  .btn-cancel:hover {{ background: #777; }}
+  .btn-download:disabled {{ background: #333; color: #666; cursor: not-allowed; }}
+  .btn-remove {{ background: #b53a3a; color: #fff; }}
+  .btn-remove:hover {{ background: #d04545; }}
+  .btn-remove:disabled {{ background: #333; color: #666; cursor: not-allowed; }}
+
+  #download-status {{
+    position: absolute; bottom: 10px; right: 10px; z-index: 1000;
+    display: none;
+  }}
+  #download-status .item {{
+    background: rgba(0,0,0,0.88); color: #0f0; padding: 8px 14px;
+    border-radius: 6px; margin-top: 4px; border: 1px solid #0a0;
+    font-family: monospace; font-size: 12px;
+  }}
+  #download-status .item.error {{ border-color: #f00; color: #f44; }}
+  #download-status .item.done {{ border-color: #0f0; }}
+  #download-progress {{
+    position: absolute; bottom: 10px; right: 10px; z-index: 1100;
+    display: none; background: rgba(0,0,0,0.92); color: #0f0;
+    padding: 12px 16px; border-radius: 8px; border: 1px solid #0a0;
+    font-family: monospace; font-size: 12px; min-width: 250px;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.5);
+  }}
+  #download-progress .dp-title {{ margin-bottom: 8px; font-size: 13px; }}
+  #download-progress .dp-bar {{
+    background: #0a2a0a; height: 16px; border-radius: 8px;
+    overflow: hidden; border: 1px solid #0a0;
+  }}
+  #download-progress .dp-fill {{
+    background: linear-gradient(90deg, #0a0, #0f8);
+    height: 100%; width: 0%; transition: width 0.3s ease;
+  }}
+  #download-progress .dp-stats {{ margin-top: 6px; color: #9f9; }}
+  #download-progress.error {{ border-color: #f33; color: #f66; }}
+  #download-progress .btn {{ margin-top: 10px; }}
+  .leaflet-draw.leaflet-control {{ margin-top: 8px; }}
+  .spinner {{ display: inline-block; animation: spin 1s linear infinite; }}
+  @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+
+  #remove-panel {{
+    top: 78px; left: 10px; width: 300px; border-color: #b53a3a;
+  }}
+  #remove-panel h3 {{ margin: 0 0 8px 0; color: #ff6f6f; font-size: 15px; }}
+  #remove-panel .row {{ margin: 5px 0; }}
+  #remove-panel label {{ color: #aaa; display: inline-block; width: 92px; }}
+  #remove-panel select, #remove-panel input {{
+    background: #222; color: #fff; border: 1px solid #555;
+    padding: 3px 6px; font-family: monospace; border-radius: 3px;
+  }}
+  #remove-panel .warn {{ color: #ffb37a; margin: 6px 0; }}
+  #remove-panel #remove-target {{ color: #fff; word-break: break-word; }}
+  #remove-status {{ color: #aaa; min-height: 14px; margin-top: 6px; }}
+</style>
+</head>
+<body>
+<div style="position:fixed;top:0;left:0;right:0;z-index:1300;">{_nav_bar_html("dataset")}</div>
+<div id="map"></div>
+
+<div id="info" class="panel">
+  <h3>Tile Dataset</h3>
+  <div class="stat">Total tiles: <b id="total-count">{total:,}</b></div>
+  <div class="stat">Zoom levels: <b>{', '.join(str(z) for z in sorted(by_zoom.keys())) if by_zoom else 'none'}</b></div>
+  <div class="stat">Regions: <b id="region-count">{len(regions)}</b></div>
+  <div class="stat" style="margin-top:8px; color:#f80;">
+    Draw a rectangle on the map to<br>download new tiles for that area.
+  </div>
+</div>
+
+<div id="download-panel" class="panel">
+  <h3>Download Tiles</h3>
+  <div class="row"><label>Bounds:</label> <span id="dl-bounds"></span></div>
+  <div class="row"><label>Distance:</label> <span id="dl-distance"></span></div>
+  <div class="row">
+    <label>Zoom:</label>
+    <select id="dl-zoom">
+      <option value="8">8 (~480 m/px, overview)</option>
+      <option value="9">9 (~240 m/px)</option>
+      <option value="10">10 (~120 m/px)</option>
+      <option value="11">11 (~60 m/px)</option>
+      <option value="12">12 (~30 m/px)</option>
+      <option value="13">13 (~15 m/px)</option>
+      <option value="14" selected>14 (~7.5 m/px)</option>
+      <option value="15">15 (~3.7 m/px)</option>
+      <option value="16">16 (~1.9 m/px)</option>
+      <option value="17">17 (~0.9 m/px)</option>
+    </select>
+  </div>
+  <div class="row"><label>Est. tiles:</label> <b id="dl-tile-count">-</b></div>
+  <div class="row"><label>Est. size:</label> <span id="dl-size">-</span></div>
+  <div class="row"><label>Est. time:</label> <span id="dl-time">-</span></div>
+  <div>
+    <button class="btn btn-download" id="dl-go" onclick="startDownload()">Download</button>
+    <button class="btn btn-cancel" onclick="cancelSelection()">Cancel</button>
+  </div>
+</div>
+
+<div id="download-status"></div>
+
+<div id="download-progress">
+  <div class="dp-title"><span class="spinner" id="dp-spinner">&#9881;</span> <span id="dp-label">Downloading…</span></div>
+  <div class="dp-bar"><div class="dp-fill" id="dp-fill"></div></div>
+  <div class="dp-stats" id="dp-stats">0 / 0</div>
+  <button class="btn" id="dp-close" onclick="closeProgress()" style="display:none;">Close</button>
+</div>
+
+<div id="remove-panel" class="panel">
+  <h3>Remove Tiles (kaldır)</h3>
+  <div class="warn">Deletes downloaded tiles for ONE zoom inside ONE drawn rectangle. Destructive — needs a selection + confirm.</div>
+  <div class="row">
+    <label>Zoom</label>
+    <select id="rm-zoom"></select>
+  </div>
+  <div class="row">Selection: <span id="remove-target">draw a rectangle first</span></div>
+  <button class="btn btn-remove" id="rm-go" onclick="removeTiles()" disabled>Remove selected tiles</button>
+  <div id="remove-status"></div>
+</div>
+
+<div id="regions" class="panel">
+  <b>Regions:</b>
+</div>
+
+<script>
+var map = L.map('map').setView([{center_lat}, {center_lon}], 3);
+
+var osm = L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
+  maxZoom: 19, attribution: '&copy; OSM'
+}});
+var esriSat = L.tileLayer(
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}',
+  {{ maxZoom: 19, attribution: 'Tiles &copy; Esri World Imagery' }}
+);
+var customTiles = L.tileLayer('/tiles/{{z}}/{{x}}/{{y}}.png', {{
+  maxZoom: 19, minZoom: {min_tile_zoom}, maxNativeZoom: {max_tile_zoom},
+  tms: false, opacity: 1.0, attribution: 'VNS Tiles'
+}});
+
+esriSat.addTo(map);
+customTiles.addTo(map);
+customTiles.bringToFront();
+
+L.control.layers(
+  {{ "Satellite (Esri)": esriSat, "Map (OSM)": osm }},
+  {{ "Downloaded tiles": customTiles }},
+  {{ collapsed: true, position: 'topright' }}
+).addTo(map);
+map.on('baselayerchange', function() {{
+  if (map.hasLayer(customTiles)) customTiles.bringToFront();
+}});
+
+var drawnItems = new L.FeatureGroup();
+map.addLayer(drawnItems);
+var drawControl = new L.Control.Draw({{
+  draw: {{
+    rectangle: {{ shapeOptions: {{ color: '#f80', weight: 2, fillOpacity: 0.1 }} }},
+    polyline: false, polygon: false, circle: false, marker: false, circlemarker: false
+  }},
+  edit: {{ featureGroup: drawnItems }}
+}});
+map.addControl(drawControl);
+
+var selectedBounds = null;
+
+map.on(L.Draw.Event.CREATED, function(e) {{
+  if (e.layerType === 'rectangle') {{
+    drawnItems.clearLayers();
+    drawnItems.addLayer(e.layer);
+    selectedBounds = e.layer.getBounds();
+    showDownloadPanel(selectedBounds);
+    updateRemoveTarget();
+  }}
+}});
+
+function showDownloadPanel(bounds) {{
+  var panel = document.getElementById('download-panel');
+  var sw = bounds.getSouthWest();
+  var ne = bounds.getNorthEast();
+  document.getElementById('dl-bounds').textContent =
+    sw.lat.toFixed(3) + ', ' + sw.lng.toFixed(3) + '  to  ' +
+    ne.lat.toFixed(3) + ', ' + ne.lng.toFixed(3);
+  var distLat = (ne.lat - sw.lat) * 111;
+  var distLon = (ne.lng - sw.lng) * 111 * Math.cos((sw.lat + ne.lat) / 2 * Math.PI / 180);
+  var maxDist = Math.max(distLat, distLon);
+  document.getElementById('dl-distance').textContent = maxDist.toFixed(0) + ' km';
+  updateTileEstimate();
+  panel.style.display = 'block';
+}}
+
+document.getElementById('dl-zoom').addEventListener('change', updateTileEstimate);
+
+function updateTileEstimate() {{
+  if (!selectedBounds) return;
+  var zoom = parseInt(document.getElementById('dl-zoom').value);
+  var sw = selectedBounds.getSouthWest();
+  var ne = selectedBounds.getNorthEast();
+  var n = Math.pow(2, zoom);
+  var x1 = Math.floor((sw.lng + 180) / 360 * n);
+  var x2 = Math.floor((ne.lng + 180) / 360 * n);
+  var y1 = Math.floor((1 - Math.log(Math.tan(ne.lat * Math.PI/180) + 1/Math.cos(ne.lat * Math.PI/180)) / Math.PI) / 2 * n);
+  var y2 = Math.floor((1 - Math.log(Math.tan(sw.lat * Math.PI/180) + 1/Math.cos(sw.lat * Math.PI/180)) / Math.PI) / 2 * n);
+  var count = (Math.abs(x2 - x1) + 1) * (Math.abs(y2 - y1) + 1);
+  document.getElementById('dl-tile-count').textContent = count.toLocaleString();
+  var sizeBytes = count * 30 * 1024;
+  var sizeStr = sizeBytes < 1024*1024 ? (sizeBytes/1024).toFixed(0) + ' KB' :
+                sizeBytes < 1024*1024*1024 ? (sizeBytes/1024/1024).toFixed(1) + ' MB' :
+                (sizeBytes/1024/1024/1024).toFixed(2) + ' GB';
+  document.getElementById('dl-size').textContent = '~' + sizeStr;
+  var timeSec = count * 0.1;
+  var timeStr = timeSec < 60 ? timeSec.toFixed(0) + 's' :
+                timeSec < 3600 ? (timeSec/60).toFixed(1) + ' min' :
+                (timeSec/3600).toFixed(1) + ' hr';
+  document.getElementById('dl-time').textContent = '~' + timeStr;
+  var btn = document.getElementById('dl-go');
+  if (count > 50000) {{
+    btn.disabled = true;
+    btn.textContent = 'Too many tiles (max 50K)';
+  }} else {{
+    btn.disabled = false;
+    btn.textContent = 'Download ' + count.toLocaleString() + ' tiles';
+  }}
+}}
+
+function cancelSelection() {{
+  document.getElementById('download-panel').style.display = 'none';
+  drawnItems.clearLayers();
+  selectedBounds = null;
+  updateRemoveTarget();
+}}
+
+var dlPollTimer = null;
+
+function closeProgress() {{
+  var box = document.getElementById('download-progress');
+  box.style.display = 'none';
+  box.className = '';
+}}
+
+function pollDownloadProgress() {{
+  fetch('/api/download/progress')
+    .then(function(r) {{ return r.json(); }})
+    .then(function(s) {{
+      var box = document.getElementById('download-progress');
+      var fill = document.getElementById('dp-fill');
+      var stats = document.getElementById('dp-stats');
+      var label = document.getElementById('dp-label');
+      var pct = s.total > 0 ? Math.floor(100 * s.done / s.total) : 0;
+      fill.style.width = pct + '%';
+      stats.textContent = s.done.toLocaleString() + ' / ' + s.total.toLocaleString() +
+        ' tiles (' + pct + '%)';
+      if (s.finished) {{
+        if (dlPollTimer) {{ clearInterval(dlPollTimer); dlPollTimer = null; }}
+        document.getElementById('dp-spinner').style.display = 'none';
+        document.getElementById('dp-close').style.display = 'inline-block';
+        if (s.error) {{
+          box.className = 'error';
+          label.textContent = 'Error: ' + s.error;
+        }} else {{
+          fill.style.width = '100%';
+          label.textContent = 'Download complete';
+          stats.textContent = s.downloaded.toLocaleString() + ' new tiles  •  ' +
+            s.total_in_db.toLocaleString() + ' total in DB  •  ' + s.elapsed.toFixed(1) + 's';
+          customTiles.setUrl('/tiles/{{z}}/{{x}}/{{y}}.png?' + Date.now());
+          document.getElementById('total-count').textContent = s.total_in_db.toLocaleString();
+          refreshRemoveZoomOptions();
+        }}
+      }}
+    }})
+    .catch(function(err) {{
+      var stats = document.getElementById('dp-stats');
+      if (stats) stats.textContent = 'Polling error: ' + err;
+    }});
+}}
+
+function startDownload() {{
+  if (!selectedBounds) return;
+  var sw = selectedBounds.getSouthWest();
+  var ne = selectedBounds.getNorthEast();
+  var zoom = parseInt(document.getElementById('dl-zoom').value);
+  var params = new URLSearchParams({{
+    lat_min: sw.lat, lat_max: ne.lat, lon_min: sw.lng, lon_max: ne.lng, zoom: zoom
+  }});
+  document.getElementById('download-panel').style.display = 'none';
+  var box = document.getElementById('download-progress');
+  box.className = '';
+  box.style.display = 'block';
+  document.getElementById('dp-spinner').style.display = 'inline-block';
+  document.getElementById('dp-close').style.display = 'none';
+  document.getElementById('dp-label').textContent = 'Downloading z' + zoom + ' …';
+  document.getElementById('dp-fill').style.width = '0%';
+  document.getElementById('dp-stats').textContent = 'Starting…';
+  fetch('/api/download?' + params.toString())
+    .then(function(r) {{ return r.json().then(function(d) {{ return {{ok: r.ok, data: d}}; }}); }})
+    .then(function(res) {{
+      if (!res.ok || res.data.error) {{
+        box.className = 'error';
+        document.getElementById('dp-spinner').style.display = 'none';
+        document.getElementById('dp-close').style.display = 'inline-block';
+        document.getElementById('dp-label').textContent =
+          'Error: ' + (res.data.error || 'start failed');
+        return;
+      }}
+      if (dlPollTimer) clearInterval(dlPollTimer);
+      dlPollTimer = setInterval(pollDownloadProgress, 600);
+      pollDownloadProgress();
+    }})
+    .catch(function(err) {{
+      box.className = 'error';
+      document.getElementById('dp-spinner').style.display = 'none';
+      document.getElementById('dp-close').style.display = 'inline-block';
+      document.getElementById('dp-label').textContent = 'Network error: ' + err;
+    }});
+}}
+
+// ---- Tile removal (kaldır): explicit zoom + drawn rect + confirm ----
+function refreshRemoveZoomOptions() {{
+  var select = document.getElementById('rm-zoom');
+  if (!select) return;
+  var previous = select.value;
+  fetch('/api/tile-zooms')
+    .then(function(r) {{ return r.json(); }})
+    .then(function(data) {{
+      var zooms = data.zooms || [];
+      select.innerHTML = '';
+      if (!zooms.length) {{
+        var empty = document.createElement('option');
+        empty.value = '';
+        empty.textContent = 'No downloaded tiles';
+        select.appendChild(empty);
+      }} else {{
+        zooms.forEach(function(item) {{
+          var option = document.createElement('option');
+          option.value = String(item.zoom);
+          option.textContent = 'z' + item.zoom + ' (' + item.count.toLocaleString() + ' tiles)';
+          select.appendChild(option);
+        }});
+        var values = zooms.map(function(item) {{ return String(item.zoom); }});
+        if (previous && values.indexOf(previous) >= 0) select.value = previous;
+      }}
+      updateRemoveTarget();
+    }});
+}}
+
+function updateRemoveTarget() {{
+  var target = document.getElementById('remove-target');
+  var btn = document.getElementById('rm-go');
+  if (!selectedBounds) {{
+    target.textContent = 'draw a rectangle first';
+    btn.disabled = true;
+    return;
+  }}
+  var sw = selectedBounds.getSouthWest();
+  var ne = selectedBounds.getNorthEast();
+  target.textContent = sw.lat.toFixed(3) + ', ' + sw.lng.toFixed(3) + ' to ' +
+    ne.lat.toFixed(3) + ', ' + ne.lng.toFixed(3);
+  btn.disabled = false;
+}}
+
+function removeTiles() {{
+  if (!selectedBounds) {{ alert('Draw a rectangle to select tiles to remove.'); return; }}
+  var zoom = document.getElementById('rm-zoom').value;
+  if (!zoom) {{ alert('Select a zoom level to remove.'); return; }}
+  var sw = selectedBounds.getSouthWest();
+  var ne = selectedBounds.getNorthEast();
+  if (!confirm('Permanently delete z' + zoom + ' tiles inside the drawn rectangle from the local DB? This cannot be undone.')) return;
+  var status = document.getElementById('remove-status');
+  status.textContent = 'removing…';
+  fetch('/api/tiles/remove', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json' }},
+    body: JSON.stringify({{
+      confirm: true, zoom: Number(zoom),
+      lat_min: sw.lat, lat_max: ne.lat, lon_min: sw.lng, lon_max: ne.lng
+    }})
+  }})
+    .then(function(r) {{ return r.json().then(function(d) {{ return {{ ok: r.ok, data: d }}; }}); }})
+    .then(function(res) {{
+      if (!res.ok || res.data.error) {{
+        status.textContent = 'error: ' + (res.data.error || 'remove failed');
+        return;
+      }}
+      status.textContent = 'removed ' + res.data.removed_tiles + ' tiles (' +
+        res.data.removed_files + ' files) — ' + res.data.total_in_db + ' left in DB';
+      document.getElementById('total-count').textContent = Number(res.data.total_in_db).toLocaleString();
+      customTiles.setUrl('/tiles/{{z}}/{{x}}/{{y}}.png?' + Date.now());
+      refreshRemoveZoomOptions();
+    }})
+    .catch(function(err) {{ status.textContent = 'error: ' + err; }});
+}}
+
+// ---- Coverage regions ----
+var regions = {json.dumps(regions)};
+var regionsDiv = document.getElementById('regions');
+
+function boxesOverlap(a, b) {{
+  var pad = 0.02;
+  return !(a.lat_max + pad < b.lat_min || b.lat_max + pad < a.lat_min ||
+           a.lon_max + pad < b.lon_min || b.lon_max + pad < a.lon_min);
+}}
+
+var footprints = regions.map(function(r) {{
+  return {{
+    lat_min: r.lat_min, lat_max: r.lat_max,
+    lon_min: r.lon_min, lon_max: r.lon_max,
+    zooms: [r.zoom], tiles: r.count, center: r.center.slice()
+  }};
+}});
+
+var mergedSomething = true;
+while (mergedSomething) {{
+  mergedSomething = false;
+  for (var i = 0; i < footprints.length && !mergedSomething; i++) {{
+    for (var j = i + 1; j < footprints.length; j++) {{
+      if (boxesOverlap(footprints[i], footprints[j])) {{
+        var a = footprints[i], b = footprints[j];
+        a.lat_min = Math.min(a.lat_min, b.lat_min);
+        a.lat_max = Math.max(a.lat_max, b.lat_max);
+        a.lon_min = Math.min(a.lon_min, b.lon_min);
+        a.lon_max = Math.max(a.lon_max, b.lon_max);
+        a.tiles += b.tiles;
+        b.zooms.forEach(function(z) {{ if (a.zooms.indexOf(z) < 0) a.zooms.push(z); }});
+        a.center = [(a.lat_min + a.lat_max) / 2, (a.lon_min + a.lon_max) / 2];
+        footprints.splice(j, 1);
+        mergedSomething = true;
+        break;
+      }}
+    }}
+  }}
+}}
+
+function zoomLabel(zooms) {{
+  zooms.sort(function(x, y) {{ return x - y; }});
+  if (zooms.length === 1) return 'z' + zooms[0];
+  var contiguous = true;
+  for (var k = 1; k < zooms.length; k++) {{
+    if (zooms[k] !== zooms[k - 1] + 1) {{ contiguous = false; break; }}
+  }}
+  return contiguous ? ('z' + zooms[0] + '-' + zooms[zooms.length - 1])
+                    : ('z' + zooms.join(', z'));
+}}
+
+footprints.forEach(function(f) {{
+  var bounds = [[f.lat_min - 0.01, f.lon_min - 0.01],
+                [f.lat_max + 0.01, f.lon_max + 0.01]];
+  L.rectangle(bounds, {{
+    color: '#ff5252', weight: 2, opacity: 0.9,
+    fillColor: '#ff5252', fillOpacity: 0.06, dashArray: '6,4'
+  }}).addTo(map);
+  var distKm = Math.round(Math.max(
+    (f.lat_max - f.lat_min) * 111,
+    (f.lon_max - f.lon_min) * 111 * Math.cos(f.center[0] * Math.PI / 180)
+  ));
+  var btn = document.createElement('button');
+  btn.textContent = zoomLabel(f.zooms) + ' | ' + f.tiles.toLocaleString() + ' tiles | ~'
+    + distKm + 'km | ' + f.center[0].toFixed(1) + ', ' + f.center[1].toFixed(1);
+  btn.onclick = function() {{ map.fitBounds(bounds, {{padding: [50, 50]}}); }};
+  regionsDiv.appendChild(btn);
+}});
+
+var regionCountEl = document.getElementById('region-count');
+if (regionCountEl) regionCountEl.textContent = footprints.length;
+
+if (regions.length > 0) {{
+  var allBounds = [];
+  regions.forEach(function(r) {{
+    allBounds.push([r.lat_min, r.lon_min]);
+    allBounds.push([r.lat_max, r.lon_max]);
+  }});
+  map.fitBounds(allBounds, {{padding: [50, 50]}});
+}}
+
+refreshRemoveZoomOptions();
+</script>
+</body>
+</html>"""
+
+
 def make_html(db_path: str) -> str:
     by_zoom = get_tile_bounds(db_path)
 
@@ -1847,73 +2498,6 @@ def make_html(db_path: str) -> str:
     border-radius: 8px; font-size: 12px; border: 1px solid #555;
   }}
 
-  #info {{ top: 44px; right: 10px; max-width: 280px; }}
-  #info h3 {{ margin: 0 0 8px 0; color: #0f0; font-size: 15px; }}
-  #info .stat {{ color: #aaa; margin: 2px 0; }}
-  #info .stat b {{ color: #fff; }}
-  #info a {{ color: #00e5ff; text-decoration: none; }}
-
-  #regions {{ bottom: 10px; left: 10px; max-height: 200px; overflow-y: auto; }}
-  #regions button {{
-    display: block; width: 100%; text-align: left; margin: 2px 0;
-    background: #222; color: #0f0; border: 1px solid #444;
-    padding: 4px 8px; cursor: pointer; font-family: monospace; font-size: 11px;
-    border-radius: 3px;
-  }}
-  #regions button:hover {{ background: #333; border-color: #0f0; }}
-
-  #download-panel {{
-    top: 44px; left: 50%; transform: translateX(-50%);
-    display: none; text-align: center; min-width: 400px;
-    border-color: #f80;
-  }}
-  #download-panel h3 {{ margin: 0 0 10px 0; color: #f80; }}
-  #download-panel .row {{ margin: 4px 0; text-align: left; }}
-  #download-panel label {{ color: #aaa; display: inline-block; width: 100px; }}
-  #download-panel select, #download-panel input {{
-    background: #222; color: #fff; border: 1px solid #555;
-    padding: 3px 6px; font-family: monospace; border-radius: 3px;
-  }}
-  #download-panel .btn {{
-    margin: 8px 4px 0; padding: 6px 20px; border: none; border-radius: 4px;
-    cursor: pointer; font-family: monospace; font-size: 13px; font-weight: bold;
-  }}
-  .btn-download {{ background: #0a0; color: #000; }}
-  .btn-download:hover {{ background: #0c0; }}
-  .btn-cancel {{ background: #555; color: #fff; }}
-  .btn-cancel:hover {{ background: #777; }}
-  .btn-download:disabled {{ background: #333; color: #666; cursor: not-allowed; }}
-
-  #download-status {{
-    position: absolute; bottom: 10px; right: 10px; z-index: 1000;
-    display: none;
-  }}
-  #download-status .item {{
-    background: rgba(0,0,0,0.88); color: #0f0; padding: 8px 14px;
-    border-radius: 6px; margin-top: 4px; border: 1px solid #0a0;
-    font-family: monospace; font-size: 12px;
-  }}
-  #download-status .item.error {{ border-color: #f00; color: #f44; }}
-  #download-status .item.done {{ border-color: #0f0; }}
-  #download-progress {{
-    position: absolute; bottom: 10px; right: 10px; z-index: 1100;
-    display: none; background: rgba(0,0,0,0.92); color: #0f0;
-    padding: 12px 16px; border-radius: 8px; border: 1px solid #0a0;
-    font-family: monospace; font-size: 12px; min-width: 250px;
-    box-shadow: 0 2px 12px rgba(0,0,0,0.5);
-  }}
-  #download-progress .dp-title {{ margin-bottom: 8px; font-size: 13px; }}
-  #download-progress .dp-bar {{
-    background: #0a2a0a; height: 16px; border-radius: 8px;
-    overflow: hidden; border: 1px solid #0a0;
-  }}
-  #download-progress .dp-fill {{
-    background: linear-gradient(90deg, #0a0, #0f8);
-    height: 100%; width: 0%; transition: width 0.3s ease;
-  }}
-  #download-progress .dp-stats {{ margin-top: 6px; color: #9f9; }}
-  #download-progress.error {{ border-color: #f33; color: #f66; }}
-  #download-progress .btn {{ margin-top: 10px; }}
   .leaflet-draw.leaflet-control {{ margin-top: 46px; }}
   .panel-title {{
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1969,35 +2553,45 @@ def make_html(db_path: str) -> str:
   #flight-panel .mini-btn:hover {{ border-color: #00e5ff; }}
   #route-save-status {{ color: #aaa; min-height: 14px; margin-top: 3px; }}
   #flight-status {{ color: #00e5ff; }}
-  #lowrate-panel {{
-    top: 10px; right: 335px; width: 360px; max-height: 390px; overflow-y: auto;
-    border-color: #ffc107;
+  #flight-panel details.section {{
+    margin: 8px 0; border: 1px solid #2a3a44; border-radius: 5px;
+    background: rgba(255,255,255,0.02);
   }}
-  #lowrate-panel h3 {{ margin: 0 0 8px 0; color: #ffd54f; font-size: 15px; }}
-  #lowrate-panel .row {{ margin: 5px 0; display: flex; align-items: center; gap: 6px; }}
-  #lowrate-panel label {{ color: #aaa; width: 78px; flex: 0 0 78px; }}
-  #lowrate-panel select, #lowrate-panel input {{
-    min-width: 0; flex: 1;
-    background: #222; color: #fff; border: 1px solid #555;
-    padding: 3px 6px; font-family: monospace; border-radius: 3px;
+  #flight-panel details.section > summary {{
+    cursor: pointer; padding: 6px 8px; font-weight: bold; color: #00e5ff;
+    list-style: none; user-select: none; border-radius: 5px;
   }}
-  #lowrate-panel .btn {{
-    margin: 8px 3px 0 0; padding: 6px 10px; border: none; border-radius: 4px;
-    cursor: pointer; font-family: monospace; font-size: 12px; font-weight: bold;
-    background: #ffc107; color: #1b1400;
+  #flight-panel details.section > summary::-webkit-details-marker {{ display: none; }}
+  #flight-panel details.section > summary::before {{ content: "\\25B8  "; color: #6f8593; }}
+  #flight-panel details.section[open] > summary::before {{ content: "\\25BE  "; }}
+  #flight-panel details.section .section-body {{ padding: 4px 8px 8px; }}
+  #flight-panel details.section.disabled > summary {{ color: #7a8699; }}
+  #flight-panel .hr-scaffold {{ opacity: 0.55; }}
+  #flight-panel .hr-scaffold input, #flight-panel .hr-scaffold select {{
+    background: #1a1f24; color: #8a98a2; border-color: #333;
   }}
-  #lowrate-panel .btn:disabled {{ opacity: 0.5; cursor: not-allowed; }}
-  #lowrate-status {{ color: #aaa; min-height: 16px; margin-top: 5px; }}
-  #lowrate-results table, #faiss-results table, #lightglue-verify table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
-  #lowrate-results th, #lowrate-results td,
+  #flight-panel .scaffold-note {{
+    color: #ffb37a; font-size: 11px; margin: 4px 0 2px; line-height: 1.35;
+  }}
+  #flight-panel .fusion-only {{ display: none; }}
+  #flight-panel.fusion-on .fusion-only {{ display: flex; }}
+  #flight-panel .live-metrics .metric {{ margin: 2px 0; }}
+  #flight-panel .live-head {{
+    color: #8bc34a; font-weight: bold; margin: 6px 0 3px; font-size: 12px;
+  }}
+  #flight-panel .pill {{
+    display: inline-block; padding: 1px 7px; border-radius: 9px; font-size: 11px;
+    border: 1px solid #2a3a44;
+  }}
+  #flight-panel .pill.fused {{ color: #00e5ff; border-color: #00e5ff; }}
+  #flight-panel .pill.raw {{ color: #ffd54f; border-color: #ffd54f; }}
+  #faiss-results table, #lightglue-verify table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
   #faiss-results th, #faiss-results td,
   #lightglue-verify th, #lightglue-verify td {{
     text-align: right; border-bottom: 1px solid #333; padding: 3px 2px;
   }}
-  #lowrate-results th:first-child, #lowrate-results td:first-child,
   #faiss-results th:first-child, #faiss-results td:first-child,
   #lightglue-verify th:first-child, #lightglue-verify td:first-child {{ text-align: left; }}
-  #lowrate-results .ok {{ color: #8bc34a; }}
   #faiss-panel {{ border-color: #ffd54f; }}
   #faiss-panel h3 {{ color: #ffd54f; }}
   #camera-panel {{
@@ -2041,53 +2635,6 @@ def make_html(db_path: str) -> str:
 <div style="position:fixed;top:0;left:0;right:0;z-index:1300;">{_nav_bar_html("map")}</div>
 <div id="map"></div>
 
-<div id="info" class="panel">
-  <h3>VNS Tile Viewer</h3>
-  <div class="stat">Total tiles: <b id="total-count">{total:,}</b></div>
-  <div class="stat">Zoom levels: <b>{', '.join(str(z) for z in sorted(by_zoom.keys())) if by_zoom else 'none'}</b></div>
-  <div class="stat">Regions: <b id="region-count">{len(regions)}</b></div>
-  <div class="stat" style="margin-top:8px; color:#f80;">
-    Draw a rectangle on the map to<br>download new tiles for that area.
-  </div>
-</div>
-
-<div id="download-panel" class="panel">
-  <h3>Download Tiles</h3>
-  <div class="row"><label>Bounds:</label> <span id="dl-bounds"></span></div>
-  <div class="row"><label>Distance:</label> <span id="dl-distance"></span></div>
-  <div class="row">
-    <label>Zoom:</label>
-    <select id="dl-zoom">
-      <option value="8">8 (~480 m/px, overview)</option>
-      <option value="9">9 (~240 m/px)</option>
-      <option value="10">10 (~120 m/px)</option>
-      <option value="11">11 (~60 m/px)</option>
-      <option value="12">12 (~30 m/px)</option>
-      <option value="13">13 (~15 m/px)</option>
-      <option value="14" selected>14 (~7.5 m/px)</option>
-      <option value="15">15 (~3.7 m/px)</option>
-      <option value="16">16 (~1.9 m/px)</option>
-      <option value="17">17 (~0.9 m/px)</option>
-    </select>
-  </div>
-  <div class="row"><label>Est. tiles:</label> <b id="dl-tile-count">-</b></div>
-  <div class="row"><label>Est. size:</label> <span id="dl-size">-</span></div>
-  <div class="row"><label>Est. time:</label> <span id="dl-time">-</span></div>
-  <div>
-    <button class="btn btn-download" id="dl-go" onclick="startDownload()">Download</button>
-    <button class="btn btn-cancel" onclick="cancelSelection()">Cancel</button>
-  </div>
-</div>
-
-<div id="download-status"></div>
-
-<div id="download-progress">
-  <div class="dp-title"><span class="spinner" id="dp-spinner">&#9881;</span> <span id="dp-label">Downloading…</span></div>
-  <div class="dp-bar"><div class="dp-fill" id="dp-fill"></div></div>
-  <div class="dp-stats" id="dp-stats">0 / 0</div>
-  <button class="btn" id="dp-close" onclick="closeProgress()" style="display:none;">Close</button>
-</div>
-
 <div id="flight-panel" class="panel">
   <h3>VBN Test Flight</h3>
   <div class="metric">Route: <b id="route-count">0 points</b></div>
@@ -2101,49 +2648,99 @@ def make_html(db_path: str) -> str:
     <button class="mini-btn" onclick="deleteSelectedRoute()">Delete</button>
   </div>
   <div id="route-save-status"></div>
-  <div class="row">
-    <label>Dataset</label>
-    <select id="flight-config">
-      {config_options}
-    </select>
-  </div>
-  <div class="row">
-    <label>Matcher</label>
-    <select id="flight-matcher">
-      <option value="template">template</option>
-      <option value="faiss">faiss</option>
-      <option value="patch">patch</option>
-      <option value="lightglue" selected>lightglue</option>
-    </select>
-  </div>
-  <div class="row">
-    <label>Tile Zoom</label>
-    <select id="flight-tile-zoom">
-      {flight_zoom_options}
-    </select>
-  </div>
-  <div class="row"><label>Duration</label><input id="flight-duration" type="number" value="45" min="1" step="1"></div>
-  <div class="row"><label>Camera FPS</label><input id="flight-record-hz" type="number" value="1" min="0.2" step="0.2"></div>
-  <div class="row"><label>Altitude ft</label><input id="flight-alt-ft" type="number" value="2000" min="50" step="25"></div>
-  <div class="row"><label>FOV deg</label><input id="flight-fov" type="number" value="60" min="10" max="120" step="5"></div>
-  <div class="row"><label>Search m</label><input id="flight-search-radius" type="number" value="800" min="0" step="50"></div>
-  <div class="row"><label>Max Search m</label><input id="flight-max-search-radius" type="number" value="3000" min="0" step="50"></div>
-  <div class="row"><label>Top-K</label><input id="flight-top-k" type="number" value="10" min="1" step="1"></div>
-  <div class="row"><label>Speed</label><input id="flight-speed" type="number" value="1" min="0" step="0.25"></div>
-  <div class="row"><label>Until Done</label><input id="flight-until-done" type="checkbox" checked></div>
-  <div class="row"><label>LightGlue Viz</label><input id="flight-lightglue-viz" type="checkbox" checked></div>
-  <div class="row"><label>LightGlue Verify</label><input id="flight-verify" type="checkbox"></div>
+
+  <details class="section" id="lowfreq-section" open>
+    <summary>Low-Frequency Localization</summary>
+    <div class="section-body">
+      <div class="row">
+        <label>Dataset</label>
+        <select id="flight-config">
+          {config_options}
+        </select>
+      </div>
+      <div class="row">
+        <label>Matcher</label>
+        <select id="flight-matcher">
+          <option value="template">template</option>
+          <option value="faiss">faiss</option>
+          <option value="patch">patch</option>
+          <option value="lightglue" selected>lightglue</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Tile Zoom</label>
+        <select id="flight-tile-zoom">
+          {flight_zoom_options}
+        </select>
+      </div>
+      <div class="row"><label>Duration</label><input id="flight-duration" type="number" value="45" min="1" step="1"></div>
+      <div class="row"><label>Camera FPS</label><input id="flight-record-hz" type="number" value="1" min="0.2" step="0.2"></div>
+      <div class="row"><label>Altitude ft</label><input id="flight-alt-ft" type="number" value="2000" min="50" step="25"></div>
+      <div class="row"><label>FOV deg</label><input id="flight-fov" type="number" value="60" min="10" max="120" step="5"></div>
+      <div class="row"><label>Search m</label><input id="flight-search-radius" type="number" value="800" min="0" step="50"></div>
+      <div class="row"><label>Max Search m</label><input id="flight-max-search-radius" type="number" value="3000" min="0" step="50"></div>
+      <div class="row"><label>Top-K</label><input id="flight-top-k" type="number" value="10" min="1" step="1"></div>
+      <div class="row"><label>Speed</label><input id="flight-speed" type="number" value="1" min="0" step="0.25"></div>
+      <div class="row"><label>Until Done</label><input id="flight-until-done" type="checkbox" checked></div>
+      <div class="row"><label>LightGlue Viz</label><input id="flight-lightglue-viz" type="checkbox" checked></div>
+      <div class="row"><label>LightGlue Verify</label><input id="flight-verify" type="checkbox"></div>
+      <div class="live-head" style="color:#00e5ff;">Fusion &amp; scheduler (wired)</div>
+      <div class="row"><label>Use Fusion</label><input id="flight-use-fusion" type="checkbox"></div>
+      <div class="row"><label title="Run the relocalizer ~1/N frames; coast on dead-reckoning between fixes (needs fusion to coast).">Low-rate 1/N</label><input id="flight-low-rate-n" type="number" value="1" min="1" step="1"></div>
+      <div class="row fusion-only"><label title="Mahalanobis chi-square gate width for accepting a low-rate fix.">Gate k</label><input id="flight-fusion-gate-k" type="number" value="3.0" min="0" step="0.5"></div>
+      <div class="row"><label title="Optional: force a relocalization whenever predicted 1-sigma uncertainty exceeds this many metres. Blank = off.">Uncert m</label><input id="flight-low-rate-uncert" type="number" placeholder="off" min="0" step="10"></div>
+      <div class="row"><label title="Force a relocalization on track loss even within the 1/N schedule.">Run on loss</label><input id="flight-low-rate-on-loss" type="checkbox" checked></div>
+    </div>
+  </details>
+
+  <details class="section disabled" id="highfreq-section">
+    <summary>High-Frequency Tracker (scaffold)</summary>
+    <div class="section-body hr-scaffold">
+      <div class="scaffold-note">M2 visual frame-to-frame tracker is merged + tested but NOT wired into the runtime yet — these controls do nothing until wiring lands.</div>
+      <div class="row"><label>Use HR</label><input id="hr-use" type="checkbox" disabled></div>
+      <div class="row">
+        <label>HR Backbone</label>
+        <select id="hr-backbone" disabled>
+          <option value="lk">lk-optical-flow</option>
+          <option value="orb">orb</option>
+          <option value="superpoint">superpoint</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>HR Device</label>
+        <select id="hr-device" disabled>
+          <option value="auto">auto</option>
+          <option value="cuda">cuda</option>
+          <option value="cpu">cpu</option>
+        </select>
+      </div>
+      <div class="row"><label>HR Target Hz</label><input id="hr-target-hz" type="number" value="30" min="1" step="1" disabled></div>
+    </div>
+  </details>
+
   <button class="btn primary" onclick="startTestFlight()">Start</button>
   <button class="btn quiet" id="flight-pause-btn" onclick="togglePauseTestFlight()" disabled>Pause</button>
   <button class="btn danger" onclick="stopTestFlight()">Stop</button>
   <button class="btn quiet" onclick="clearRoute()">Clear</button>
-  <div style="margin-top:9px;">
-    <div class="metric">Status: <b id="flight-status">idle</b></div>
+
+  <div class="live-metrics" style="margin-top:9px;">
+    <div class="live-head">Live Metrics</div>
+    <div class="metric">Status: <b id="flight-status">idle</b> <span id="flight-fused-pill" class="pill raw" style="display:none;">raw</span></div>
     <div class="metric">Frame: <b id="flight-frame">-</b></div>
     <div class="metric">Tile zoom: <b id="flight-zoom">-</b></div>
+    <div class="metric">Schedule: <b id="flight-schedule">-</b></div>
+    <div class="metric">Uncertainty: <b id="flight-uncert">-</b></div>
+    <div class="metric">Localization FPS: <b id="flight-fps">-</b></div>
+    <div class="metric">Matches / inliers: <b id="flight-match-inl">-</b></div>
+    <div class="metric">Query KP: <b id="flight-qkp">-</b></div>
+    <div class="metric">Candidates / top-1 score: <b id="flight-cand">-</b></div>
     <div class="metric">Error: <b id="flight-error">-</b></div>
     <div class="metric">Mean: <b id="flight-mean">-</b></div>
+    <div class="metric">CEP50: <b id="flight-cep50">-</b></div>
     <div class="metric">CEP90: <b id="flight-cep90">-</b></div>
+    <div class="live-head">Summary</div>
+    <div class="metric">Valid / held / skipped: <b id="flight-vhs">0 / 0 / 0</b></div>
+    <div class="metric">False-lock (&gt;200m): <b id="flight-fl">0</b></div>
   </div>
 </div>
 
@@ -2175,30 +2772,6 @@ def make_html(db_path: str) -> str:
   <div id="faiss-results"><div style="color:#7a8699;">no flight data</div></div>
 </div>
 
-<div id="lowrate-panel" class="panel collapsed">
-  <h3>Low-Rate Query</h3>
-  <div class="row">
-    <label>Dataset</label>
-    <select id="lowrate-config">
-      {config_options}
-    </select>
-  </div>
-  <div class="row"><label>Image</label><input id="lowrate-image" value="data/tiles/15/19551/12558.png"></div>
-  <div class="row"><label>Top-K</label><input id="lowrate-topk" type="number" value="5" min="1" max="25" step="1"></div>
-  <div class="row">
-    <label>Device</label>
-    <select id="lowrate-device">
-      <option value="">config</option>
-      <option value="auto">auto</option>
-      <option value="cuda">cuda</option>
-      <option value="cpu">cpu</option>
-    </select>
-  </div>
-  <button class="btn" id="lowrate-run" onclick="runLowRateQuery()">Query</button>
-  <div id="lowrate-status">idle</div>
-  <div id="lowrate-results"></div>
-</div>
-
 <div id="camera-panel" class="panel">
   <h3>Camera Frame</h3>
   <div id="camera-wrap" style="display:none;">
@@ -2221,10 +2794,6 @@ def make_html(db_path: str) -> str:
   <div id="match-wrap" style="display:none;">
     <img id="match-viz" alt="">
   </div>
-</div>
-
-<div id="regions" class="panel">
-  <b>Regions:</b>
 </div>
 
 <script>
@@ -2261,17 +2830,13 @@ map.on('baselayerchange', function() {{
   if (map.hasLayer(customTiles)) customTiles.bringToFront();
 }});
 
-// Draw control
-var drawnItems = new L.FeatureGroup();
+// Draw control — route polyline only. Tile download/removal lives on /dataset.
 var routeItems = new L.FeatureGroup();
-map.addLayer(drawnItems);
 map.addLayer(routeItems);
 
 var drawControl = new L.Control.Draw({{
   draw: {{
-    rectangle: {{
-      shapeOptions: {{ color: '#f80', weight: 2, fillOpacity: 0.1 }}
-    }},
+    rectangle: false,
     polyline: {{
       shapeOptions: {{ color: '#00e5ff', weight: 3, opacity: 0.9 }}
     }},
@@ -2281,7 +2846,6 @@ var drawControl = new L.Control.Draw({{
 }});
 map.addControl(drawControl);
 
-var selectedBounds = null;
 var routeLayer = null;
 var routePoints = [];
 var savedRoutes = {json.dumps(routes_response(regions)["routes"])};
@@ -2297,13 +2861,6 @@ var flightErrorSeries = [];
 var flightLastPlotFrame = -1;
 
 map.on(L.Draw.Event.CREATED, function(e) {{
-  if (e.layerType === 'rectangle') {{
-    drawnItems.clearLayers();
-    drawnItems.addLayer(e.layer);
-    selectedBounds = e.layer.getBounds();
-    showDownloadPanel(selectedBounds);
-    return;
-  }}
   if (e.layerType === 'polyline') {{
     setRoute(e.layer);
   }}
@@ -2314,165 +2871,6 @@ map.on(L.Draw.Event.EDITED, function(e) {{
     if (layer === routeLayer) updateRoutePoints();
   }});
 }});
-
-function showDownloadPanel(bounds) {{
-  var panel = document.getElementById('download-panel');
-  var sw = bounds.getSouthWest();
-  var ne = bounds.getNorthEast();
-
-  document.getElementById('dl-bounds').textContent =
-    sw.lat.toFixed(3) + ', ' + sw.lng.toFixed(3) + '  to  ' +
-    ne.lat.toFixed(3) + ', ' + ne.lng.toFixed(3);
-
-  var distLat = (ne.lat - sw.lat) * 111;
-  var distLon = (ne.lng - sw.lng) * 111 * Math.cos((sw.lat + ne.lat) / 2 * Math.PI / 180);
-  var maxDist = Math.max(distLat, distLon);
-  document.getElementById('dl-distance').textContent = maxDist.toFixed(0) + ' km';
-
-  updateTileEstimate();
-  panel.style.display = 'block';
-}}
-
-document.getElementById('dl-zoom').addEventListener('change', updateTileEstimate);
-
-function updateTileEstimate() {{
-  if (!selectedBounds) return;
-  var zoom = parseInt(document.getElementById('dl-zoom').value);
-  var sw = selectedBounds.getSouthWest();
-  var ne = selectedBounds.getNorthEast();
-
-  // Estimate tile count
-  var n = Math.pow(2, zoom);
-  var x1 = Math.floor((sw.lng + 180) / 360 * n);
-  var x2 = Math.floor((ne.lng + 180) / 360 * n);
-  var y1 = Math.floor((1 - Math.log(Math.tan(ne.lat * Math.PI/180) + 1/Math.cos(ne.lat * Math.PI/180)) / Math.PI) / 2 * n);
-  var y2 = Math.floor((1 - Math.log(Math.tan(sw.lat * Math.PI/180) + 1/Math.cos(sw.lat * Math.PI/180)) / Math.PI) / 2 * n);
-  var count = (Math.abs(x2 - x1) + 1) * (Math.abs(y2 - y1) + 1);
-
-  document.getElementById('dl-tile-count').textContent = count.toLocaleString();
-  // ~30KB per tile average
-  var sizeBytes = count * 30 * 1024;
-  var sizeStr = sizeBytes < 1024*1024 ? (sizeBytes/1024).toFixed(0) + ' KB' :
-                sizeBytes < 1024*1024*1024 ? (sizeBytes/1024/1024).toFixed(1) + ' MB' :
-                (sizeBytes/1024/1024/1024).toFixed(2) + ' GB';
-  document.getElementById('dl-size').textContent = '~' + sizeStr;
-  var timeSec = count * 0.1;
-  var timeStr = timeSec < 60 ? timeSec.toFixed(0) + 's' :
-                timeSec < 3600 ? (timeSec/60).toFixed(1) + ' min' :
-                (timeSec/3600).toFixed(1) + ' hr';
-  document.getElementById('dl-time').textContent = '~' + timeStr;
-
-  var btn = document.getElementById('dl-go');
-  if (count > 50000) {{
-    btn.disabled = true;
-    btn.textContent = 'Too many tiles (max 50K)';
-  }} else {{
-    btn.disabled = false;
-    btn.textContent = 'Download ' + count.toLocaleString() + ' tiles';
-  }}
-}}
-
-function cancelSelection() {{
-  document.getElementById('download-panel').style.display = 'none';
-  drawnItems.clearLayers();
-  selectedBounds = null;
-}}
-
-var dlPollTimer = null;
-
-function closeProgress() {{
-  var box = document.getElementById('download-progress');
-  box.style.display = 'none';
-  box.className = '';
-}}
-
-function pollDownloadProgress() {{
-  fetch('/api/download/progress')
-    .then(function(r) {{ return r.json(); }})
-    .then(function(s) {{
-      var box = document.getElementById('download-progress');
-      var fill = document.getElementById('dp-fill');
-      var stats = document.getElementById('dp-stats');
-      var label = document.getElementById('dp-label');
-      var pct = s.total > 0 ? Math.floor(100 * s.done / s.total) : 0;
-      fill.style.width = pct + '%';
-      stats.textContent = s.done.toLocaleString() + ' / ' + s.total.toLocaleString() +
-        ' tiles (' + pct + '%)';
-      if (s.finished) {{
-        if (dlPollTimer) {{ clearInterval(dlPollTimer); dlPollTimer = null; }}
-        document.getElementById('dp-spinner').style.display = 'none';
-        document.getElementById('dp-close').style.display = 'inline-block';
-        if (s.error) {{
-          box.className = 'error';
-          label.textContent = 'Error: ' + s.error;
-        }} else {{
-          fill.style.width = '100%';
-          label.textContent = 'Download complete';
-          stats.textContent = s.downloaded.toLocaleString() + ' new tiles  •  ' +
-            s.total_in_db.toLocaleString() + ' total in DB  •  ' + s.elapsed.toFixed(1) + 's';
-          customTiles.setUrl('/tiles/{{z}}/{{x}}/{{y}}.png?' + Date.now());
-          document.getElementById('total-count').textContent = s.total_in_db.toLocaleString();
-          loadRoutesFromServer(false);
-          refreshTileZoomOptions(true);
-        }}
-      }}
-    }})
-    .catch(function(err) {{
-      var stats = document.getElementById('dp-stats');
-      if (stats) stats.textContent = 'Polling error: ' + err;
-    }});
-}}
-
-function startDownload() {{
-  if (!selectedBounds) return;
-  var sw = selectedBounds.getSouthWest();
-  var ne = selectedBounds.getNorthEast();
-  var zoom = parseInt(document.getElementById('dl-zoom').value);
-
-  var params = new URLSearchParams({{
-    lat_min: sw.lat, lat_max: ne.lat,
-    lon_min: sw.lng, lon_max: ne.lng,
-    zoom: zoom
-  }});
-
-  document.getElementById('download-panel').style.display = 'none';
-
-  var box = document.getElementById('download-progress');
-  box.className = '';
-  box.style.display = 'block';
-  document.getElementById('dp-spinner').style.display = 'inline-block';
-  document.getElementById('dp-close').style.display = 'none';
-  document.getElementById('dp-label').textContent = 'Downloading z' + zoom + ' …';
-  document.getElementById('dp-fill').style.width = '0%';
-  document.getElementById('dp-stats').textContent = 'Starting…';
-
-  fetch('/api/download?' + params.toString())
-    .then(function(r) {{
-      return r.json().then(function(d) {{ return {{ok: r.ok, data: d}}; }});
-    }})
-    .then(function(res) {{
-      if (!res.ok || res.data.error) {{
-        box.className = 'error';
-        document.getElementById('dp-spinner').style.display = 'none';
-        document.getElementById('dp-close').style.display = 'inline-block';
-        document.getElementById('dp-label').textContent =
-          'Error: ' + (res.data.error || 'start failed');
-        return;
-      }}
-      if (dlPollTimer) clearInterval(dlPollTimer);
-      dlPollTimer = setInterval(pollDownloadProgress, 600);
-      pollDownloadProgress();
-    }})
-    .catch(function(err) {{
-      box.className = 'error';
-      document.getElementById('dp-spinner').style.display = 'none';
-      document.getElementById('dp-close').style.display = 'inline-block';
-      document.getElementById('dp-label').textContent = 'Network error: ' + err;
-    }});
-
-  drawnItems.clearLayers();
-  selectedBounds = null;
-}}
 
 function setRoute(layer) {{
   routeItems.clearLayers();
@@ -2660,6 +3058,7 @@ function startTestFlight() {{
   }}
 
   clearFlightOverlay();
+  var uncertRaw = document.getElementById('flight-low-rate-uncert').value;
   var payload = {{
     config: document.getElementById('flight-config').value,
     route: routePoints,
@@ -2678,13 +3077,17 @@ function startTestFlight() {{
     route_until_complete: document.getElementById('flight-until-done').checked,
     include_match_debug: document.getElementById('flight-lightglue-viz').checked,
     lightglue_verify: document.getElementById('flight-verify').checked,
-    show_lightglue_window: false,
-    lightglue_window_every_n: 1,
-    lightglue_window_wait_ms: 50,
+    // Wired low-rate scheduler + fusion controls (iter_events reads these).
+    use_fusion: document.getElementById('flight-use-fusion').checked,
+    low_rate_every_n: Math.max(1, Number(document.getElementById('flight-low-rate-n').value) || 1),
+    fusion_gate_k: Number(document.getElementById('flight-fusion-gate-k').value),
+    low_rate_run_on_loss: document.getElementById('flight-low-rate-on-loss').checked,
     include_frames: true,
-    no_gate: true,
-    use_gpu: false
+    no_gate: true
   }};
+  if (uncertRaw !== '' && !isNaN(Number(uncertRaw))) {{
+    payload.low_rate_uncertainty_m = Number(uncertRaw);
+  }}
 
   fetch('/api/test-flight/start', {{
     method: 'POST',
@@ -2727,65 +3130,6 @@ function togglePauseTestFlight() {{
       pollFlight();
     }})
     .catch(function(err) {{ alert('Pause/resume failed: ' + err); }});
-}}
-
-function runLowRateQuery() {{
-  var btn = document.getElementById('lowrate-run');
-  var status = document.getElementById('lowrate-status');
-  var results = document.getElementById('lowrate-results');
-  var payload = {{
-    config: document.getElementById('lowrate-config').value,
-    image: document.getElementById('lowrate-image').value,
-    top_k: Number(document.getElementById('lowrate-topk').value || 5),
-    device: document.getElementById('lowrate-device').value || null,
-    use_gpu: false
-  }};
-  btn.disabled = true;
-  status.textContent = 'running query...';
-  results.innerHTML = '';
-  fetch('/api/low-rate/query', {{
-    method: 'POST',
-    headers: {{ 'Content-Type': 'application/json' }},
-    body: JSON.stringify(payload)
-  }})
-    .then(function(r) {{ return r.json().then(function(data) {{ return {{ ok: r.ok, data: data }}; }}); }})
-    .then(function(res) {{
-      if (!res.ok) {{
-        status.textContent = 'error';
-        results.textContent = res.data.error || 'Query failed.';
-        return;
-      }}
-      status.textContent = 'done';
-      renderLowRateResults(res.data);
-    }})
-    .catch(function(err) {{
-      status.textContent = 'error';
-      results.textContent = String(err);
-    }})
-    .finally(function() {{ btn.disabled = false; }});
-}}
-
-function renderLowRateResults(data) {{
-  var results = document.getElementById('lowrate-results');
-  var truth = data.true_location
-    ? '<div class="ok">truth ' + Number(data.true_location[0]).toFixed(6) + ', ' + Number(data.true_location[1]).toFixed(6) + '</div>'
-    : '<div>truth unavailable</div>';
-  var html = '<div>dim ' + data.descriptor_dim + ' | top-' + data.top_k + '</div>' + truth;
-  html += '<table><thead><tr><th>rank</th><th>tile</th><th>dist</th><th>err m</th></tr></thead><tbody>';
-  (data.matches || []).forEach(function(m) {{
-    html += '<tr>' +
-      '<td>' + m.rank + '</td>' +
-      '<td>' + m.tile_id + '</td>' +
-      '<td>' + Number(m.distance).toFixed(4) + '</td>' +
-      '<td>' + (m.error_m === undefined ? '-' : Number(m.error_m).toFixed(2)) + '</td>' +
-      '</tr>';
-  }});
-  html += '</tbody></table>';
-  if (data.matches && data.matches.length) {{
-    var best = data.matches[0];
-    html += '<div class="ok">best ' + Number(best.lat_center).toFixed(6) + ', ' + Number(best.lon_center).toFixed(6) + '</div>';
-  }}
-  results.innerHTML = html;
 }}
 
 function isTypingTarget(target) {{
@@ -2840,10 +3184,41 @@ function updateFlightState(data) {{
 
   var metrics = data.metrics || {{}};
   document.getElementById('flight-mean').textContent = formatMeters(metrics.mean_error_m);
+  document.getElementById('flight-cep50').textContent = formatMeters(metrics.cep50_m);
   document.getElementById('flight-cep90').textContent = formatMeters(metrics.cep90_m);
   document.getElementById('eg-max').textContent = formatMeters(metrics.max_error_m);
   document.getElementById('eg-mean').textContent = formatMeters(metrics.mean_error_m);
   renderStatsMetrics(metrics);
+
+  // Live summary counters (backend authoritative).
+  var valid = metrics.valid_frames == null ? 0 : metrics.valid_frames;
+  var held = metrics.held_frames == null ? 0 : metrics.held_frames;
+  var skipped = metrics.skipped_frames == null ? 0 : metrics.skipped_frames;
+  document.getElementById('flight-vhs').textContent = valid + ' / ' + held + ' / ' + skipped;
+  document.getElementById('flight-fl').textContent = statFalseLocks;
+
+  // Localization FPS: prefer backend fps; else derive from frames / wall elapsed.
+  var fps = metrics.fps;
+  if ((fps == null || !isFinite(fps)) && data.started_at) {{
+    var endT = data.finished_at || (Date.now() / 1000);
+    var wall = Math.max(0.001, endT - data.started_at);
+    var frames = data.event_count || 0;
+    fps = frames > 0 ? frames / wall : null;
+  }}
+  document.getElementById('flight-fps').textContent =
+    (fps == null || !isFinite(fps)) ? '-' : fps.toFixed(2) + ' Hz';
+
+  // Fused vs raw indicator: ON only when this run used fusion.
+  var pill = document.getElementById('flight-fused-pill');
+  if (pill) {{
+    if (cfg.use_fusion) {{
+      pill.style.display = 'inline-block';
+      pill.className = 'pill fused';
+      pill.textContent = 'fused';
+    }} else {{
+      pill.style.display = 'none';
+    }}
+  }}
 
   if (data.latest_event) {{
     drawFlightEvent(data.latest_event);
@@ -2863,6 +3238,14 @@ function resetFlightStats() {{
   ['st-acc', 'st-held', 'st-fl'].forEach(function(id) {{
     var el = document.getElementById(id); if (el) el.textContent = '0';
   }});
+  // Live-metrics block (flight panel).
+  ['flight-frame', 'flight-schedule', 'flight-uncert', 'flight-fps',
+   'flight-match-inl', 'flight-qkp', 'flight-cand', 'flight-error',
+   'flight-mean', 'flight-cep50', 'flight-cep90'].forEach(function(id) {{
+    var el = document.getElementById(id); if (el) el.textContent = '-';
+  }});
+  var vhs = document.getElementById('flight-vhs'); if (vhs) vhs.textContent = '0 / 0 / 0';
+  var fl = document.getElementById('flight-fl'); if (fl) fl.textContent = '0';
   drawStatsScatter();
 }}
 
@@ -3009,6 +3392,25 @@ function drawFlightEvent(ev) {{
   document.getElementById('flight-frame').textContent =
     (ev.frame_index + 1) + ' / ' + ev.total_frames + ' @ ' + ev.t_sec.toFixed(1) + 's';
   document.getElementById('flight-error').textContent = formatMeters(ev.error_m);
+
+  // Live per-frame fields straight off the runtime event.
+  var reason = ev.schedule_reason || (ev.low_rate_ran === false ? 'coast' : 'every-frame');
+  document.getElementById('flight-schedule').textContent =
+    reason + (ev.low_rate_ran === false ? ' (coast)' : '');
+  document.getElementById('flight-uncert').textContent = formatMeters(ev.uncertainty_m);
+
+  var dbg = ev.matcher_debug || {{}};
+  var nm = (dbg.n_matches == null) ? '-' : dbg.n_matches;
+  var ni = (dbg.n_inliers == null) ? '-' : dbg.n_inliers;
+  document.getElementById('flight-match-inl').textContent = nm + ' / ' + ni;
+  document.getElementById('flight-qkp').textContent = (dbg.n_kp_query == null) ? '-' : dbg.n_kp_query;
+
+  var cands = ev.candidates || [];
+  var top1 = cands.length
+    ? (cands[0].score == null ? (cands[0].distance == null ? '-' : 'd=' + Number(cands[0].distance).toFixed(3))
+       : Number(cands[0].score).toFixed(3))
+    : '-';
+  document.getElementById('flight-cand').textContent = cands.length + ' / ' + top1;
 
   if (ev.frame_index > flightLastPlotFrame) {{
     flightLastPlotFrame = ev.frame_index;
@@ -3302,83 +3704,10 @@ function cropSizeText(debug) {{
   return Math.round(debug.mosaic_crop_size[0]) + ' x ' + Math.round(debug.mosaic_crop_size[1]) + ' px';
 }}
 
-// Existing regions
+// Tile coverage data — used here only to frame the map on the downloaded AOI.
+// The coverage footprints + region buttons + download/removal controls live on
+// the Dataset page (/dataset).
 var regions = {json.dumps(regions)};
-var regionsDiv = document.getElementById('regions');
-
-// Merge per-zoom region boxes that cover the same area into one footprint, so
-// downloading a region at several zooms no longer stacks translucent red boxes.
-function boxesOverlap(a, b) {{
-  var pad = 0.02;
-  return !(a.lat_max + pad < b.lat_min || b.lat_max + pad < a.lat_min ||
-           a.lon_max + pad < b.lon_min || b.lon_max + pad < a.lon_min);
-}}
-
-var footprints = regions.map(function(r) {{
-  return {{
-    lat_min: r.lat_min, lat_max: r.lat_max,
-    lon_min: r.lon_min, lon_max: r.lon_max,
-    zooms: [r.zoom], tiles: r.count,
-    center: r.center.slice()
-  }};
-}});
-
-var mergedSomething = true;
-while (mergedSomething) {{
-  mergedSomething = false;
-  for (var i = 0; i < footprints.length && !mergedSomething; i++) {{
-    for (var j = i + 1; j < footprints.length; j++) {{
-      if (boxesOverlap(footprints[i], footprints[j])) {{
-        var a = footprints[i], b = footprints[j];
-        a.lat_min = Math.min(a.lat_min, b.lat_min);
-        a.lat_max = Math.max(a.lat_max, b.lat_max);
-        a.lon_min = Math.min(a.lon_min, b.lon_min);
-        a.lon_max = Math.max(a.lon_max, b.lon_max);
-        a.tiles += b.tiles;
-        b.zooms.forEach(function(z) {{ if (a.zooms.indexOf(z) < 0) a.zooms.push(z); }});
-        a.center = [(a.lat_min + a.lat_max) / 2, (a.lon_min + a.lon_max) / 2];
-        footprints.splice(j, 1);
-        mergedSomething = true;
-        break;
-      }}
-    }}
-  }}
-}}
-
-function zoomLabel(zooms) {{
-  zooms.sort(function(x, y) {{ return x - y; }});
-  if (zooms.length === 1) return 'z' + zooms[0];
-  var contiguous = true;
-  for (var k = 1; k < zooms.length; k++) {{
-    if (zooms[k] !== zooms[k - 1] + 1) {{ contiguous = false; break; }}
-  }}
-  return contiguous ? ('z' + zooms[0] + '-' + zooms[zooms.length - 1])
-                    : ('z' + zooms.join(', z'));
-}}
-
-footprints.forEach(function(f) {{
-  var bounds = [[f.lat_min - 0.01, f.lon_min - 0.01],
-                [f.lat_max + 0.01, f.lon_max + 0.01]];
-  L.rectangle(bounds, {{
-    color: '#ff5252', weight: 2, opacity: 0.9,
-    fillColor: '#ff5252', fillOpacity: 0.06, dashArray: '6,4'
-  }}).addTo(map);
-
-  var distKm = Math.round(Math.max(
-    (f.lat_max - f.lat_min) * 111,
-    (f.lon_max - f.lon_min) * 111 * Math.cos(f.center[0] * Math.PI / 180)
-  ));
-
-  var btn = document.createElement('button');
-  btn.textContent = zoomLabel(f.zooms) + ' | ' + f.tiles.toLocaleString() + ' tiles | ~'
-    + distKm + 'km | ' + f.center[0].toFixed(1) + ', ' + f.center[1].toFixed(1);
-  btn.onclick = function() {{ map.fitBounds(bounds, {{padding: [50, 50]}}); }};
-  regionsDiv.appendChild(btn);
-}});
-
-var regionCountEl = document.getElementById('region-count');
-if (regionCountEl) regionCountEl.textContent = footprints.length;
-
 if (regions.length > 0) {{
   var allBounds = [];
   regions.forEach(function(r) {{
@@ -3521,10 +3850,18 @@ function setupCollapsiblePanels() {{
   }});
 }}
 
+// Show fusion-only controls (gate k) only when fusion is enabled.
+function syncFusionControls() {{
+  var on = document.getElementById('flight-use-fusion').checked;
+  document.getElementById('flight-panel').classList.toggle('fusion-on', on);
+}}
+document.getElementById('flight-use-fusion').addEventListener('change', syncFusionControls);
+
 setupCollapsiblePanels();
 refreshRouteSelect();
 refreshTileZoomOptions(true);
 loadDefaultRoute();
+syncFusionControls();
 
 // Keep Atlas synchronized even when a test flight is started externally.
 pollFlight();
@@ -3550,6 +3887,14 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
 
         if parsed.path == "/backend":
             html = make_backend_html()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode())
+            return
+
+        if parsed.path == "/dataset":
+            html = make_dataset_html(self.db_path)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
@@ -3681,6 +4026,11 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/low-rate/query":
             data, code = low_rate_query_response(self._read_json_body())
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/tiles/remove":
+            data, code = remove_tiles_response(self._read_json_body())
             self._json_response(data, code)
             return
 
