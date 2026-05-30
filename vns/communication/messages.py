@@ -44,6 +44,34 @@ class NavigationState:
 
 
 @dataclass(frozen=True)
+class ImuSample:
+    """A single inertial measurement decoded from autopilot telemetry.
+
+    Specific force (accelerometer, body frame, m/s^2) and angular rate
+    (gyroscope, body frame, rad/s). This is the canonical inertial sample the
+    telemetry receiver PRODUCES from incoming MAVLink ``RAW_IMU`` /
+    ``SCALED_IMU`` messages, and that the high_rate INS path (M2) consumes for
+    dead-reckoning propagation.
+
+    Units are SI to match the high_rate INS expectations:
+    * ``accel_x/y/z`` -- specific force in m/s^2 (body x/y/z).
+    * ``gyro_x/y/z``  -- angular rate in rad/s (body x/y/z).
+    """
+
+    t_sec: float
+    accel_x: float
+    accel_y: float
+    accel_z: float
+    gyro_x: float
+    gyro_y: float
+    gyro_z: float
+    source: str = "autopilot"
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class CameraFrameRequest:
     """Request to render or capture a camera frame for a navigation state."""
 
