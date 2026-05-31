@@ -133,6 +133,9 @@ class RealDataBenchmarkRunner:
         self.camera = camera
         self.gate = gate
         self.options = options or RealBenchmarkOptions()
+        # Per-sequence raw events, populated by run(); lets callers (e.g. the
+        # DataTest map renderer) visualize GT-vs-estimate per frame after a run.
+        self.events_by_sequence: dict[str, list[TestFlightEvent]] = {}
 
     # -- public API ------------------------------------------------------
 
@@ -145,6 +148,7 @@ class RealDataBenchmarkRunner:
 
         for seq in self.sequences:
             run_result = self._run_sequence(seq)
+            self.events_by_sequence[seq.sequence_id] = run_result.events
             metrics = flight_metrics(
                 run_result.events,
                 elapsed_s=run_result.elapsed_s,

@@ -17,7 +17,7 @@ call. It imports existing modules ONLY; it never imports or edits
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,7 @@ class DataTestResult:
     bbox: tuple[float, float, float, float]
     result_json: Path
     suite: Any  # BenchmarkSuiteResult
+    events: list = field(default_factory=list)  # per-frame TestFlightEvent (for the map)
 
 
 def _build_adapter(dataset: str, root: Path):
@@ -185,6 +186,7 @@ def run_datatest(cfg: DataTestConfig) -> DataTestResult:
     suite.save_json(cfg.result_json)
 
     per_seq = suite.metadata.get("per_sequence", {}).get(seq.sequence_id, {})
+    events = runner.events_by_sequence.get(seq.sequence_id, [])
     return DataTestResult(
         dataset=cfg.dataset,
         sequence_id=seq.sequence_id,
@@ -198,4 +200,5 @@ def run_datatest(cfg: DataTestConfig) -> DataTestResult:
         bbox=refdb.bbox,
         result_json=cfg.result_json,
         suite=suite,
+        events=events,
     )

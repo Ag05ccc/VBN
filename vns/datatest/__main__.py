@@ -60,6 +60,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--top-k", type=int, default=10)
     p.add_argument("--max-cep90-m", type=float, default=None,
                    help="Grade each sequence against this CEP90 floor; else sanity-only.")
+    p.add_argument("--map", dest="make_map", action="store_true",
+                   help="Write a standalone Leaflet HTML map (GT track vs estimates) to the work dir.")
     p.add_argument("-v", "--verbose", action="store_true")
     return p.parse_args(argv)
 
@@ -108,6 +110,24 @@ def main(argv: list[str] | None = None) -> int:
           f"held_rate: {_fmt(res.held_rate)}")
     print(f"passed (sanity): {res.passed}")
     print(f"result JSON -> {res.result_json}")
+
+    if args.make_map:
+        from vns.datatest.visualize import render_datatest_map
+
+        gate_tag = "gated" if cfg.use_gate else "ungated"
+        out = cfg.work_dir / f"datatest_map_{gate_tag}.html"
+        stats = {
+            "frames": res.n_frames,
+            "CEP50": _fmt(res.cep50_m, "m"),
+            "CEP90": _fmt(res.cep90_m, "m"),
+            "held": _fmt(res.held_rate),
+            "mode": gate_tag,
+        }
+        path = render_datatest_map(
+            res.events, res.bbox, out,
+            title=f"DataTest {res.dataset}/{res.sequence_id}", stats=stats,
+        )
+        print(f"map -> {path}")
     return 0 if res.passed else 1
 
 
