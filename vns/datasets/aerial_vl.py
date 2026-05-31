@@ -87,6 +87,10 @@ class AerialVLAdapter:
         if not self.root.exists():
             raise FileNotFoundError(f"AerialVL root not found: {self.root}")
         self.prefer_large_map = prefer_large_map
+        # AerialVL ships ONE shared reference map for the whole VAL set in a
+        # sibling 'geo_referenced_map/' dir (not inside each sequence). Resolve
+        # it once so every sequence can fall back to it.
+        self._shared_map = self._find_shared_map()
 
     # -- public API ------------------------------------------------------
 
@@ -107,7 +111,34 @@ class AerialVLAdapter:
     def satellite_map_path(self, sequence: DatasetSequence | None = None) -> Path | None:
         if sequence is not None:
             return sequence.satellite_map_path
-        return self._find_map(self.root)
+        return self._find_map(self.root) or self._shared_map
+
+    def _find_shared_map(self) -> Path | None:
+        """Locate AerialVL's shared reference map (sibling ``geo_referenced_map/``).
+
+        The VAL set ships one ``@small_map@``/``@large_map@`` GeoTIFF for the whole
+        region under a top-level ``geo_referenced_map/`` dir, not per sequence. We
+        find it once (preferring the small/large map per ``prefer_large_map``).
+        """
+        map_dir = next((d for d in self.root.rglob("geo_referenced_map") if d.is_dir()), None)
+        if map_dir is not None:
+            hit = self._find_map(map_dir)
+            if hit is not None:
+                return hit
+        hints = (
+            (_LARGE_MAP_HINT, _SMALL_MAP_HINT)
+            if self.prefer_large_map
+            else (_SMALL_MAP_HINT, _LARGE_MAP_HINT)
+        )
+        for hint in hints:
+            hit = next(
+                (p for p in self.root.rglob("*")
+                 if p.is_file() and p.suffix.lower() in _MAP_EXTS and hint in p.stem.lower()),
+                None,
+            )
+            if hit is not None:
+                return hit
+        return None
 
     # -- discovery -------------------------------------------------------
 
@@ -154,7 +185,7 @@ class AerialVLAdapter:
         # Order by timestamp when available.
         frames.sort(key=lambda f: (f.timestamp_s if f.timestamp_s is not None else 0.0))
 
-        sat = self._find_map(seq_dir) or self._find_map(seq_dir.parent)
+        sat = self._find_map(seq_dir) or self._find_map(seq_dir.parent) or self._shared_map
         return DatasetSequence(
             sequence_id=seq_id,
             dataset_name=self.name,

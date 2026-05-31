@@ -5606,6 +5606,58 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
             self._json_response(data, code)
             return
 
+        # DataTest dataset/part selectors + raw inspect (no matching).
+        if parsed.path == "/api/datatest/datasets":
+            from vns.datatest.inspect import list_datasets
+            self._json_response(list_datasets())
+            return
+
+        if parsed.path == "/api/datatest/parts":
+            from vns.datatest.inspect import list_parts
+            params = parse_qs(parsed.query)
+            self._json_response(list_parts(params.get("dataset", [""])[0]))
+            return
+
+        if parsed.path == "/api/datatest/inspect":
+            from vns.datatest.inspect import inspect_payload
+            params = parse_qs(parsed.query)
+            self._json_response(inspect_payload(
+                params.get("dataset", [""])[0],
+                params.get("seq", [None])[0],
+            ))
+            return
+
+        # Raw drone photo of a part (inspect-replay camera): /datatest/rawframe?dataset=&seq=&i=
+        if parsed.path == "/datatest/rawframe":
+            from vns.datatest.inspect import inspect_frame_path
+            params = parse_qs(parsed.query)
+            try:
+                i = int(params.get("i", ["-1"])[0])
+            except ValueError:
+                i = -1
+            fp = inspect_frame_path(params.get("dataset", [""])[0], params.get("seq", [None])[0], i)
+            if fp is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            try:
+                from io import BytesIO
+                from PIL import Image
+                im = Image.open(fp).convert("RGB")
+                im.thumbnail((720, 720))
+                buf = BytesIO()
+                im.save(buf, "JPEG", quality=80)
+                data = buf.getvalue()
+            except Exception:
+                data = fp.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "max-age=3600")
+            self.send_header("Content-Length", len(data))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         # Tile image: /tiles/{z}/{x}/{y}.png
         if parsed.path.startswith("/tiles/"):
             parts = parsed.path.split("?")[0].strip("/").split("/")
