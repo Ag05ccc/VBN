@@ -1,0 +1,201 @@
+"""DataTest runner -- replay a real dataset sequence "as a real flight".
+
+Ties the pieces together WITHOUT touching the synthetic runtime:
+
+    DataTestConfig
+        -> dataset adapter (UAV-VisLoc / AerialVL)  ->  DatasetSequence
+        -> [optional subset for smoke]
+        -> build_reference_db (ortho -> tiles -> features -> faiss -> mosaic+bundle)
+        -> RealDataBenchmarkRunner.run()            ->  BenchmarkSuiteResult
+        -> CEP summary (printed + JSON)
+
+This is the single entry point the CLI (``python -m vns.datatest``) and tests
+call. It imports existing modules ONLY; it never imports or edits
+``vns/runtime/test_flight.py`` or the synthetic pipeline source.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from vns.benchmark.real_dataset_runner import RealBenchmarkOptions, RealDataBenchmarkRunner
+from vns.core.geo import bearing_deg
+from vns.datatest.config import DataTestConfig
+from vns.datatest.reference_db import build_reference_db
+from vns.simulation.camera_model import CameraModel
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class DataTestResult:
+    """Outcome of one DataTest run (a thin, JSON-friendly summary)."""
+
+    dataset: str
+    sequence_id: str
+    n_tiles: int
+    n_frames: int
+    evaluated_frames: int | None
+    cep50_m: float | None
+    cep90_m: float | None
+    held_rate: float | None
+    passed: bool
+    bbox: tuple[float, float, float, float]
+    result_json: Path
+    suite: Any  # BenchmarkSuiteResult
+
+
+def _build_adapter(dataset: str, root: Path):
+    if dataset == "uav_visloc":
+        from vns.datasets.uav_visloc import UAVVisLocAdapter
+
+        return UAVVisLocAdapter(root)
+    if dataset == "aerial_vl":
+        from vns.datasets.aerial_vl import AerialVLAdapter
+
+        return AerialVLAdapter(root)
+    raise ValueError(f"Unknown dataset {dataset!r} (expected 'uav_visloc' or 'aerial_vl')")
+
+
+def _select_sequence(sequences: list, sequence_id: str | None):
+    if not sequences:
+        raise ValueError("adapter found no sequences under the dataset root")
+    if sequence_id is None:
+        return sequences[0]
+    for seq in sequences:
+        if seq.sequence_id == sequence_id:
+            return seq
+    available = ", ".join(s.sequence_id for s in sequences)
+    raise ValueError(f"sequence {sequence_id!r} not found (available: {available})")
+
+
+def _subset_frames(seq, cfg: DataTestConfig):
+    """Apply smoke/subset knobs, returning a (possibly) smaller DatasetSequence."""
+    frames = list(seq.frames)
+    n0 = len(frames)
+    if cfg.bbox_subwindow is not None:
+        lat_min, lat_max, lon_min, lon_max = cfg.bbox_subwindow
+        frames = [
+            f for f in frames
+            if lat_min <= f.lat <= lat_max and lon_min <= f.lon <= lon_max
+        ]
+    if cfg.frame_stride > 1:
+        frames = frames[:: cfg.frame_stride]
+    if cfg.max_frames is not None:
+        frames = frames[: cfg.max_frames]
+    if not frames:
+        raise ValueError(
+            f"frame subset is empty (started with {n0} frames; "
+            f"bbox_subwindow={cfg.bbox_subwindow}, stride={cfg.frame_stride}, max={cfg.max_frames})"
+        )
+    if len(frames) != n0:
+        logger.info("Frame subset: %d -> %d frames", n0, len(frames))
+    return replace(seq, frames=tuple(frames))
+
+
+def _inject_trajectory_heading(seq):
+    """Set each frame's heading_deg to the GT-track bearing (proxy compass yaw).
+
+    Uses bearing(prev -> curr); the first frame borrows bearing(curr -> next).
+    Needed so the LightGlue-verify render aligns with the yawed real frame when
+    the dataset ships no usable compass heading.
+    """
+    fs = list(seq.frames)
+    if len(fs) < 2:
+        return seq
+    out = []
+    for i, f in enumerate(fs):
+        if i == 0:
+            hd = bearing_deg(fs[0].lat, fs[0].lon, fs[1].lat, fs[1].lon)
+        else:
+            hd = bearing_deg(fs[i - 1].lat, fs[i - 1].lon, f.lat, f.lon)
+        out.append(replace(f, heading_deg=hd))
+    return replace(seq, frames=tuple(out))
+
+
+def run_datatest(cfg: DataTestConfig) -> DataTestResult:
+    """Run one real-flight DataTest and return a CEP summary."""
+    adapter = _build_adapter(cfg.dataset, cfg.dataset_root)
+    sequences = adapter.load_sequences()
+    seq = _select_sequence(sequences, cfg.sequence_id)
+    # Pin the resolved id back onto the config so work_dir/cfg tags are stable.
+    if cfg.sequence_id is None:
+        cfg.sequence_id = seq.sequence_id
+    seq = _subset_frames(seq, cfg)
+    if cfg.derive_heading:
+        seq = _inject_trajectory_heading(seq)
+
+    logger.info(
+        "DataTest: dataset=%s seq=%s frames=%d zoom=%d matcher=%s",
+        cfg.dataset, seq.sequence_id, len(seq.frames), cfg.zoom, cfg.matcher,
+    )
+
+    refdb = build_reference_db(cfg, seq)
+
+    camera = CameraModel(fov_deg=cfg.fov_deg, output_size=cfg.input_size, apply_attitude_warp=False)
+
+    # Tracking-mode spatial gate (the real VNS operating mode): seed at the first
+    # frame's known position and let SpatialGate.filter self-track each accepted
+    # fix. The faiss no-verifier path applies gate.filter to the raw top-K, so the
+    # gate needs a deep candidate pool (gate_top_k, capped at the tile count).
+    gate = None
+    top_k = cfg.top_k
+    if cfg.use_gate and cfg.matcher == "faiss":
+        from vns.matching.spatial_gate import SpatialGate
+
+        if cfg.frame_stride > 1:
+            logger.warning(
+                "use_gate with frame_stride=%d: strided frames break gate continuity "
+                "(consecutive gates won't overlap); prefer stride 1 for gated runs.",
+                cfg.frame_stride,
+            )
+        gate = SpatialGate(
+            max_speed_ms=cfg.gate_max_speed_ms,
+            margin=cfg.gate_margin,
+            min_gate_radius_m=cfg.gate_min_radius_m,
+            conf_threshold=cfg.gate_conf_threshold,
+            conf_ratio=cfg.gate_conf_ratio,
+        )
+        f0 = seq.frames[0]
+        gate.init(f0.lat, f0.lon, t_sec=float(f0.timestamp_s) if f0.timestamp_s is not None else 0.0)
+        top_k = min(refdb.n_tiles, max(cfg.top_k, cfg.gate_top_k))
+
+    runner = RealDataBenchmarkRunner(
+        [seq],
+        mosaic=refdb.mosaic,
+        matcher_bundle=refdb.bundle,
+        camera=camera,
+        gate=gate,
+        options=RealBenchmarkOptions(
+            matcher=cfg.matcher,
+            fov_deg=cfg.fov_deg,
+            default_alt_m=cfg.default_alt_m,
+            search_radius_m=cfg.search_radius_m,
+            top_k=top_k,
+            false_lock_threshold_m=cfg.false_lock_threshold_m,
+            max_cep90_m=cfg.max_cep90_m,
+        ),
+    )
+    suite = runner.run()
+
+    cfg.result_json.parent.mkdir(parents=True, exist_ok=True)
+    suite.save_json(cfg.result_json)
+
+    per_seq = suite.metadata.get("per_sequence", {}).get(seq.sequence_id, {})
+    return DataTestResult(
+        dataset=cfg.dataset,
+        sequence_id=seq.sequence_id,
+        n_tiles=refdb.n_tiles,
+        n_frames=len(seq.frames),
+        evaluated_frames=per_seq.get("evaluated_frames"),
+        cep50_m=per_seq.get("cep50_m"),
+        cep90_m=per_seq.get("cep90_m"),
+        held_rate=per_seq.get("held_rate"),
+        passed=suite.passed,
+        bbox=refdb.bbox,
+        result_json=cfg.result_json,
+        suite=suite,
+    )

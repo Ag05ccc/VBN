@@ -10,18 +10,28 @@ On-disk layout (per the download report)::
             satellite01.tif                     # Google-Maps ortho (~0.3 m/px)
             01.csv                              # per-frame ground truth
 
-The per-AOI ``NN.csv`` columns are (header CONFIRMED, parsed case-insensitively
-and tolerant of minor renames)::
+The per-AOI ``NN.csv`` columns vary slightly by release; both are parsed
+case-insensitively and tolerant of minor renames:
 
-    filename, latitude, longitude, height, Phi, date
+    * sample/full release: ``num, filename, date, lat, lon, height, Omega, Kappa, Phi1, Phi2``
+    * documented short form: ``filename, latitude, longitude, height, Phi, date``
 
-where ``Phi`` is heading in degrees (North=0, clockwise) and ``height`` is the
-capture altitude in metres.
+``height`` is the capture altitude in metres. Heading: the short form ships a
+bare ``Phi`` (compass heading); the sample/full release ships the photogrammetric
+``Omega/Kappa/Phi1/Phi2`` triplet, which is NOT a simple compass yaw, so
+``heading_deg`` resolves to ``None`` (then defaults to 0.0 downstream). Heading is
+not load-bearing for FAISS retrieval; only the render-based LightGlue-verify path
+is heading-sensitive.
+
+The dataset-level range file may be named ``satellite_coordinates_range.csv`` OR
+``satellite_ coordinates_range.csv`` (note the SPACE in the real release) and its
+corner columns may be ``lat_min/lat_max/lon_min/lon_max`` OR the photogrammetric
+``LT_lat_map/LT_lon_map/RB_lat_map/RB_lon_map`` (LT = NW corner, RB = SE corner).
+Both spellings are handled.
 
 This adapter is deliberately tolerant: it locates ``drone/`` frames, the
 ``satelliteNN.tif`` ortho, and the ``NN.csv`` GT robustly, so a partially
-extracted archive (the real data is still downloading) still parses whatever
-AOIs are present.
+extracted archive still parses whatever AOIs are present.
 """
 
 from __future__ import annotations
@@ -44,6 +54,14 @@ _ALT_KEYS = ("height", "altitude", "alt", "alt_m", "relativealtitude")
 _HEADING_KEYS = ("phi", "heading", "yaw", "heading_deg")
 
 _RANGE_FILENAME = "satellite_coordinates_range.csv"
+# The real release names it "satellite_ coordinates_range.csv" (note the SPACE);
+# match tolerantly while preferring the documented exact name.
+_RANGE_GLOB = "satellite*coordinates*range*.csv"
+
+
+def _is_range_csv(name: str) -> bool:
+    """True for any spelling of the dataset-level range file."""
+    return "coordinates_range" in name.lower().replace(" ", "")
 
 
 def _pick(row: dict[str, str], keys: tuple[str, ...]) -> str | None:
@@ -116,7 +134,7 @@ class UAVVisLocAdapter:
         csvs = [
             p
             for p in aoi_dir.glob("*.csv")
-            if p.name.lower() != _RANGE_FILENAME
+            if not _is_range_csv(p.name)
         ]
         return csvs[0] if len(csvs) == 1 else (csvs[0] if csvs else None)
 
@@ -204,6 +222,10 @@ class UAVVisLocAdapter:
         """
         path = self.root / _RANGE_FILENAME
         if not path.exists():
+            # Real release uses a space ("satellite_ coordinates_range.csv");
+            # fall back to a tolerant glob.
+            path = next(iter(sorted(self.root.glob(_RANGE_GLOB))), None)
+        if path is None or not path.exists():
             return {}
         out: dict[str, dict[str, float]] = {}
         with path.open("r", encoding="utf-8-sig", newline="") as fh:
@@ -213,11 +235,13 @@ class UAVVisLocAdapter:
                 if aoi is None:
                     continue
                 aoi_id = Path(str(aoi)).stem.replace("satellite", "").strip() or str(aoi).strip()
+                # LT = left-top (NW corner: lat_max, lon_min);
+                # RB = right-bottom (SE corner: lat_min, lon_max).
                 bbox = {
-                    "lat_min": _to_float(_pick(row, ("lat_min", "latmin", "min_lat", "south"))),
-                    "lat_max": _to_float(_pick(row, ("lat_max", "latmax", "max_lat", "north"))),
-                    "lon_min": _to_float(_pick(row, ("lon_min", "lonmin", "min_lon", "west"))),
-                    "lon_max": _to_float(_pick(row, ("lon_max", "lonmax", "max_lon", "east"))),
+                    "lat_min": _to_float(_pick(row, ("lat_min", "latmin", "min_lat", "south", "rb_lat_map"))),
+                    "lat_max": _to_float(_pick(row, ("lat_max", "latmax", "max_lat", "north", "lt_lat_map"))),
+                    "lon_min": _to_float(_pick(row, ("lon_min", "lonmin", "min_lon", "west", "lt_lon_map"))),
+                    "lon_max": _to_float(_pick(row, ("lon_max", "lonmax", "max_lon", "east", "rb_lon_map"))),
                 }
                 if all(v is not None for v in bbox.values()):
                     out[aoi_id] = bbox  # type: ignore[assignment]
