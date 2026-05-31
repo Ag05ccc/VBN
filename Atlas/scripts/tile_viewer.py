@@ -3756,10 +3756,12 @@ def datatest_tile_path(run: str, z: int, x: int, y: int) -> Path | None:
 
 
 def make_datatest_html() -> str:
-    """Replay page: fly a real dataset frame-by-frame (photo = camera feed),
-    GT vs DataTest estimate live on the dataset's own satellite tiles."""
+    """DataTest tab: select a dataset + part and replay it frame-by-frame.
+
+    Two modes: Inspect (raw capture scrub, no matching) and Run replay
+    (a precomputed matched run: GT vs estimate over the dataset's own tiles)."""
     return ("""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>DataTest Replay</title>
+<html><head><meta charset="utf-8"><title>DataTest</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -3768,7 +3770,7 @@ def make_datatest_html() -> str:
    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
  #wrap{display:flex;height:calc(100vh - 34px)}
  #map{flex:1 1 60%}
- #side{flex:0 0 40%;max-width:540px;display:flex;flex-direction:column;gap:8px;padding:10px;overflow:auto;background:#0a1016}
+ #side{flex:0 0 40%;max-width:560px;display:flex;flex-direction:column;gap:8px;padding:10px;overflow:auto;background:#0a1016}
  #cam{width:100%;border:1px solid #16303d;background:#000;border-radius:4px}
  select,button{background:#0e1d28;color:#cfe3ec;border:1px solid #16303d;border-radius:4px;padding:4px 8px;font:inherit}
  button{cursor:pointer}
@@ -3776,95 +3778,142 @@ def make_datatest_html() -> str:
  .lab{color:#7f97a3}
  #scrub{width:100%}
  .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+ select{flex:1;min-width:120px}
 </style></head><body>
 __NAV__
 <div id="wrap">
  <div id="map"></div>
  <div id="side">
-   <div class="row"><span class="lab">Run:</span>
-     <select id="runsel" style="flex:1"></select></div>
+   <div class="row"><span class="lab">Mode</span>
+     <select id="mode"><option value="inspect">Inspect (raw)</option><option value="replay">Run replay (matched)</option></select></div>
+   <div class="row" id="inspect-sel">
+     <span class="lab">Dataset</span><select id="dssel"></select>
+     <span class="lab">Part</span><select id="partsel"></select></div>
+   <div class="row" id="replay-sel" style="display:none">
+     <span class="lab">Run</span><select id="runsel"></select></div>
    <div class="lab" id="meta"></div>
    <img id="cam" alt="drone frame"/>
-   <div class="lab" style="font-size:11px">Camera = real drone photo &middot; map: <span style="color:#00e676">&#9679; GT</span> / <span style="color:#f44336">&#9679; estimate</span> over the dataset's own satellite tiles</div>
-   <div id="stats">load a run…</div>
+   <div class="lab" style="font-size:11px">Camera = real drone photo &middot; map: <span style="color:#00e676">&#9679; GT</span><span id="estleg"> / <span style="color:#f44336">&#9679; estimate</span></span></div>
+   <div id="stats">loading…</div>
    <div class="row">
      <button id="play">&#9654; Play</button>
      <span class="lab">Speed</span>
-     <select id="speed"><option value="120">1&times;</option><option value="60">2&times;</option><option value="30">4&times;</option><option value="300">0.4&times;</option></select>
+     <select id="speed" style="flex:0"><option value="120">1&times;</option><option value="60">2&times;</option><option value="30">4&times;</option><option value="300">0.4&times;</option></select>
    </div>
    <input id="scrub" type="range" min="0" max="0" value="0"/>
  </div>
 </div>
 <script>
-let P=[],META=null,RUN=null,map=null,L_={},idx=0,timer=null;
+let P=[],VIEW={hasEst:false,frameUrl:function(){return '';}},map=null,L_={},idx=0,timer=null;
+let MODE='inspect',DS=null,PART=null;
 function errColor(e){if(e==null)return '#9e9e9e';if(e<=200)return '#00c853';if(e<=1000)return '#ff9800';return '#f44336';}
-async function init(){
-  let r={runs:[]};
-  try{ r=await (await fetch('/api/datatest/runs')).json(); }catch(e){}
-  const sel=document.getElementById('runsel'); sel.innerHTML='';
-  (r.runs||[]).forEach(function(run){var o=document.createElement('option');o.value=run.run;
-    o.textContent=run.run+' ('+run.n_frames+'f, CEP50='+(run.cep50_m?Math.round(run.cep50_m)+'m':'n/a')+(run.gated?', gated':'')+')';
-    sel.appendChild(o);});
-  sel.onchange=function(){loadRun(sel.value);};
-  if((r.runs||[]).length) loadRun(r.runs[0].run);
-  else document.getElementById('stats').textContent='No DataTest runs found. Generate one: python -m vns.datatest --dataset uav_visloc --seq 03';
-}
-async function loadRun(run){
-  RUN=run; stop();
-  const d=await (await fetch('/api/datatest/replay?run='+encodeURIComponent(run))).json();
-  if(d.error){document.getElementById('stats').textContent=d.error;return;}
-  P=d.points||[]; META=d;
-  document.getElementById('meta').textContent=d.dataset+'/'+d.sequence_id+'  z'+d.zoom+'  '+d.n_tiles+' tiles  '+d.n_frames+' frames'+(d.gated?'  [gated]':'')+(d.lightglue_verify?'  [verify]':'');
+function $(id){return document.getElementById(id);}
+
+function setupMap(bbox,tilesUrl,zoom){
   if(map){map.remove();}
-  const b=d.bbox;
-  const refBounds=L.latLngBounds([[b[0],b[2]],[b[1],b[3]]]);
-  // preferCanvas: fast vector redraw during playback. minZoom: don't allow
-  // zooming out past the region. maxBounds: keep the view near the AOI.
-  map=L.map('map',{preferCanvas:true,minZoom:Math.max(1,d.zoom-5),maxZoom:19,
-    maxBounds:refBounds.pad(1.0),maxBoundsViscosity:0.7});
+  const b=bbox, rb=L.latLngBounds([[b[0],b[2]],[b[1],b[3]]]);
+  const minZ = zoom ? Math.max(1,zoom-5) : 8;
+  map=L.map('map',{preferCanvas:true,minZoom:minZ,maxZoom:19,maxBounds:rb.pad(1.0),maxBoundsViscosity:0.7});
   L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Esri'}).addTo(map);
-  // bounds + noWrap: the reference layer only has z15 tiles for THIS AOI, so
-  // restrict requests to the AOI -- otherwise zoom-out floods the server with
-  // thousands of out-of-region tile requests and freezes the tab.
-  L.tileLayer('/datatest/tiles/'+encodeURIComponent(run)+'/{z}/{x}/{y}.png',
-    {minNativeZoom:d.zoom,maxNativeZoom:d.zoom,maxZoom:19,bounds:refBounds,noWrap:true,opacity:0.97}).addTo(map);
-  map.fitBounds(refBounds);
-  L.rectangle(refBounds,{color:'#2196f3',weight:1,fill:false,dashArray:'4'}).addTo(map);
+  if(tilesUrl){ L.tileLayer(tilesUrl,{minNativeZoom:zoom,maxNativeZoom:zoom,maxZoom:19,bounds:rb,noWrap:true,opacity:0.97}).addTo(map); }
+  map.fitBounds(rb);
+  L.rectangle(rb,{color:'#2196f3',weight:1,fill:false,dashArray:'4'}).addTo(map);
   L.polyline(P.filter(function(p){return p.gt;}).map(function(p){return p.gt;}),{color:'#00e676',weight:1.5,opacity:0.30}).addTo(map);
   L_.trail=L.polyline([],{color:'#00e676',weight:3,opacity:0.9}).addTo(map);
   L_.err=L.polyline([],{color:'#f44336',weight:1.5,opacity:0.7}).addTo(map);
-  L_.gt=L.circleMarker([b[0],b[2]],{radius:7,color:'#fff',fillColor:'#00e676',fillOpacity:1,weight:2}).addTo(map);
-  L_.est=L.circleMarker([b[0],b[2]],{radius:6,color:'#f44336',fillColor:'#f44336',fillOpacity:0.9,weight:1}).addTo(map);
-  const sc=document.getElementById('scrub'); sc.max=Math.max(0,P.length-1); sc.value=0;
-  sc.oninput=function(){seek(parseInt(sc.value));};
+  L_.gt=L.circleMarker(rb.getCenter(),{radius:7,color:'#fff',fillColor:'#00e676',fillOpacity:1,weight:2}).addTo(map);
+  L_.est=L.circleMarker(rb.getCenter(),{radius:6,color:'#f44336',fillColor:'#f44336',fillOpacity:0.9,weight:1});
+  if(VIEW.hasEst) L_.est.addTo(map);
+  $('estleg').style.display=VIEW.hasEst?'inline':'none';
+  const sc=$('scrub'); sc.max=Math.max(0,P.length-1); sc.value=0; sc.oninput=function(){seek(parseInt(sc.value));};
   seek(0);
 }
 function seek(i){
   if(!P.length)return; idx=Math.max(0,Math.min(P.length-1,i));
   const p=P[idx];
   if(p.gt) L_.gt.setLatLng(p.gt);
-  if(p.est){L_.est.setLatLng(p.est);L_.est.setStyle({color:errColor(p.err),fillColor:errColor(p.err)});
+  if(VIEW.hasEst && p.est){L_.est.setLatLng(p.est);L_.est.setStyle({color:errColor(p.err),fillColor:errColor(p.err)});
     L_.err.setLatLngs(p.gt?[p.gt,p.est]:[]);}
   else {L_.err.setLatLngs([]);}
   L_.trail.setLatLngs(P.slice(0,idx+1).filter(function(q){return q.gt;}).map(function(q){return q.gt;}));
-  document.getElementById('cam').src='/datatest/frame?run='+encodeURIComponent(RUN)+'&i='+idx;
-  document.getElementById('scrub').value=idx;
-  const errs=P.slice(0,idx+1).map(function(q){return q.err;}).filter(function(e){return e!=null;}).sort(function(a,b){return a-b;});
-  const cep=errs.length?errs[Math.floor(errs.length*0.5)]:null;
-  document.getElementById('stats').innerHTML=
-    'frame <b>'+(idx+1)+' / '+P.length+'</b><br>'+
-    '<span class="lab">status</span> '+p.status+'<br>'+
-    '<span class="lab">error</span> <span style="color:'+errColor(p.err)+'">'+(p.err==null?'held':Math.round(p.err)+' m')+'</span><br>'+
-    '<span class="lab">CEP50 so far</span> '+(cep==null?'n/a':Math.round(cep)+' m')+'<br>'+
-    '<span class="lab">GT</span> '+(p.gt?p.gt[0].toFixed(5)+', '+p.gt[1].toFixed(5):'n/a')+'<br>'+
-    '<span class="lab">est</span> '+(p.est?p.est[0].toFixed(5)+', '+p.est[1].toFixed(5):'n/a');
+  $('cam').src=VIEW.frameUrl(idx,p);
+  $('scrub').value=idx;
+  let h='frame <b>'+(idx+1)+' / '+P.length+'</b><br>';
+  if(VIEW.hasEst){
+    const errs=P.slice(0,idx+1).map(function(q){return q.err;}).filter(function(e){return e!=null;}).sort(function(a,b){return a-b;});
+    const cep=errs.length?errs[Math.floor(errs.length*0.5)]:null;
+    h+='<span class="lab">status</span> '+p.status+'<br>'+
+       '<span class="lab">error</span> <span style="color:'+errColor(p.err)+'">'+(p.err==null?'held':Math.round(p.err)+' m')+'</span><br>'+
+       '<span class="lab">CEP50 so far</span> '+(cep==null?'n/a':Math.round(cep)+' m')+'<br>'+
+       '<span class="lab">est</span> '+(p.est?p.est[0].toFixed(5)+', '+p.est[1].toFixed(5):'n/a')+'<br>';
+  } else {
+    h+='<span class="lab">alt</span> '+(p.alt==null?'n/a':Math.round(p.alt)+' m')+
+       '  <span class="lab">heading</span> '+(p.heading==null?'n/a':Math.round(p.heading)+'&deg;')+'<br>';
+  }
+  h+='<span class="lab">GT</span> '+(p.gt?p.gt[0].toFixed(5)+', '+p.gt[1].toFixed(5):'n/a');
+  $('stats').innerHTML=h;
 }
 function step(){if(idx>=P.length-1){stop();return;}seek(idx+1);}
-function play(){if(timer)return;const ms=parseInt(document.getElementById('speed').value);timer=setInterval(step,ms);document.getElementById('play').innerHTML='&#10073;&#10073; Pause';}
-function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById('play').innerHTML='&#9654; Play';}
-document.getElementById('play').onclick=function(){timer?stop():play();};
-document.getElementById('speed').onchange=function(){if(timer){stop();play();}};
-init();
+function play(){if(timer)return;const ms=parseInt($('speed').value);timer=setInterval(step,ms);$('play').innerHTML='&#10073;&#10073; Pause';}
+function stop(){if(timer){clearInterval(timer);timer=null;}$('play').innerHTML='&#9654; Play';}
+
+async function loadInspect(){
+  stop();
+  if(!DS||!PART){return;}
+  const d=await (await fetch('/api/datatest/inspect?dataset='+encodeURIComponent(DS)+'&seq='+encodeURIComponent(PART))).json();
+  if(d.error){$('stats').textContent=d.error;return;}
+  P=d.points||[];
+  VIEW={hasEst:false,frameUrl:function(i,p){return '/datatest/rawframe?dataset='+encodeURIComponent(DS)+'&seq='+encodeURIComponent(PART)+'&i='+p.i;}};
+  $('meta').textContent=d.dataset+' / '+d.sequence_id+'  '+d.n_frames+' frames'+(d.stride>1?' (every '+d.stride+')':'')+(d.has_map?'  [has map]':'  [no map]');
+  setupMap(d.bbox,null,null);
+}
+async function loadRun(run){
+  stop();
+  const d=await (await fetch('/api/datatest/replay?run='+encodeURIComponent(run))).json();
+  if(d.error){$('stats').textContent=d.error;return;}
+  P=d.points||[];
+  VIEW={hasEst:true,frameUrl:function(i,p){return '/datatest/frame?run='+encodeURIComponent(run)+'&i='+i;}};
+  $('meta').textContent=d.dataset+'/'+d.sequence_id+'  z'+d.zoom+'  '+d.n_tiles+' tiles  '+d.n_frames+' frames'+(d.gated?'  [gated]':'')+(d.lightglue_verify?'  [verify]':'');
+  setupMap(d.bbox,'/datatest/tiles/'+encodeURIComponent(run)+'/{z}/{x}/{y}.png',d.zoom);
+}
+async function fillParts(){
+  const r=await (await fetch('/api/datatest/parts?dataset='+encodeURIComponent(DS))).json();
+  const sel=$('partsel'); sel.innerHTML='';
+  (r.parts||[]).forEach(function(p){var o=document.createElement('option');o.value=p.sequence_id;
+    o.textContent=p.sequence_id+' ('+p.n_frames+'f'+(p.has_map?'':', no map')+')'; sel.appendChild(o);});
+  if(r.error){$('stats').textContent=r.error;}
+  PART=(r.parts&&r.parts.length)?r.parts[0].sequence_id:null;
+  if(PART) loadInspect(); else $('stats').textContent='No parts for this dataset.';
+}
+async function fillDatasets(){
+  const r=await (await fetch('/api/datatest/datasets')).json();
+  const sel=$('dssel'); sel.innerHTML='';
+  (r.datasets||[]).filter(function(d){return d.available;}).forEach(function(d){var o=document.createElement('option');o.value=d.dataset;o.textContent=d.label;sel.appendChild(o);});
+  sel.onchange=function(){DS=sel.value;fillParts();};
+  $('partsel').onchange=function(){PART=$('partsel').value;loadInspect();};
+  if(sel.options.length){DS=sel.options[0].value;await fillParts();}
+}
+async function fillRuns(){
+  let r={runs:[]}; try{r=await (await fetch('/api/datatest/runs')).json();}catch(e){}
+  const sel=$('runsel'); sel.innerHTML='';
+  (r.runs||[]).forEach(function(run){var o=document.createElement('option');o.value=run.run;
+    o.textContent=run.run+' ('+run.n_frames+'f, CEP50='+(run.cep50_m?Math.round(run.cep50_m)+'m':'n/a')+(run.gated?', gated':'')+')';sel.appendChild(o);});
+  sel.onchange=function(){loadRun(sel.value);};
+  if((r.runs||[]).length) loadRun(r.runs[0].run);
+  else $('stats').textContent='No matched runs yet. Generate one: python -m vns.datatest --dataset uav_visloc --seq 03';
+}
+function setMode(m){
+  MODE=m;
+  $('inspect-sel').style.display = m==='inspect'?'flex':'none';
+  $('replay-sel').style.display = m==='replay'?'flex':'none';
+  stop();
+  if(m==='inspect'){ if(DS&&PART) loadInspect(); else fillDatasets(); }
+  else { fillRuns(); }
+}
+$('mode').onchange=function(){setMode($('mode').value);};
+$('play').onclick=function(){timer?stop():play();};
+$('speed').onchange=function(){if(timer){stop();play();}};
+setMode('inspect');
 </script></body></html>""").replace("__NAV__", _nav_bar_html("datatest"))
 
 
