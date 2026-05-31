@@ -3957,7 +3957,7 @@ async function loadInspect(){
   P=d.points||[];
   VIEW={hasEst:false,frameUrl:function(i,p){return '/datatest/rawframe?dataset='+encodeURIComponent(DS)+'&seq='+encodeURIComponent(PART)+'&i='+p.i;}};
   $('meta').textContent=d.dataset+' / '+d.sequence_id+'  '+d.n_frames+' frames'+(d.stride>1?' (every '+d.stride+')':'');
-  $('params').textContent='INSPECT (raw capture, no matching)\n'+d.dataset+' / '+d.sequence_id+'   frames '+d.n_frames+(d.stride>1?'  (every '+d.stride+')':'')+'   '+(d.has_map?'has reference map':'no reference map');
+  $('params').textContent='INSPECT (raw capture, no matching)\\n'+d.dataset+' / '+d.sequence_id+'   frames '+d.n_frames+(d.stride>1?'  (every '+d.stride+')':'')+'   '+(d.has_map?'has reference map':'no reference map');
   setupMap(d.bbox,null,null);
 }
 async function loadRun(run){
@@ -3968,9 +3968,9 @@ async function loadRun(run){
   VIEW={hasEst:true,frameUrl:function(i,p){return '/datatest/frame?run='+encodeURIComponent(run)+'&i='+i;}};
   $('meta').textContent=d.dataset+'/'+d.sequence_id+'  '+(d.mode||'')+'  '+d.n_frames+' frames';
   $('params').textContent=
-    'mode: '+(d.mode||'?')+'   matcher: '+(d.matcher||'?')+'   backbone: '+(d.backbone||'?')+'/'+(d.descriptor||'?')+'\n'+
-    'zoom z'+d.zoom+'   tiles '+d.n_tiles+'   gate '+(d.gated?'on':'off')+'   verify '+(d.lightglue_verify?'on':'off')+'   match_gsd '+(d.match_gsd?'on':'off')+'\n'+
-    'alt '+(d.default_alt_m||'?')+'m   fov '+(d.fov_deg||'?')+'°\n'+
+    'mode: '+(d.mode||'?')+'   matcher: '+(d.matcher||'?')+'   backbone: '+(d.backbone||'?')+'/'+(d.descriptor||'?')+'\\n'+
+    'zoom z'+d.zoom+'   tiles '+d.n_tiles+'   gate '+(d.gated?'on':'off')+'   verify '+(d.lightglue_verify?'on':'off')+'   match_gsd '+(d.match_gsd?'on':'off')+'\\n'+
+    'alt '+(d.default_alt_m||'?')+'m   fov '+(d.fov_deg||'?')+'°\\n'+
     'CEP50 '+(d.cep50_m?Math.round(d.cep50_m)+'m':'n/a')+'   CEP90 '+(d.cep90_m?Math.round(d.cep90_m)+'m':'n/a')+'   held '+(d.held_rate!=null?Math.round(100*d.held_rate)+'%':'n/a')+'   eval '+(d.evaluated_frames!=null?d.evaluated_frames:'?')+'/'+d.n_frames;
   setupMap(d.bbox,'/datatest/tiles/'+encodeURIComponent(run)+'/{z}/{x}/{y}.png',d.zoom);
 }
