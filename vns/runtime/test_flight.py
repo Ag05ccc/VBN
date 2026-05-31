@@ -119,6 +119,14 @@ class TestFlightOptions:
     # branch only runs when the low-rate scheduler skips a frame).
     high_rate: bool = False
     high_rate_gsd_m: float | None = None
+    # Which high-rate frame-to-frame backend to build when high_rate is ON:
+    #   "patch"     -> DINOv3 patch-grid correlation (default, current behavior)
+    #   "lightglue" -> SuperPoint+LightGlue keypoint matching (sub-pixel)
+    # Default "patch" keeps the high_rate path byte-identical to the prior build.
+    high_rate_backend: str = "patch"
+    # For the "lightglue" backend: match frames this many apart (in-between
+    # frames coast on a constant-velocity extrapolation). 1 = every pair.
+    high_rate_match_interval: int = 5
 
 
 @dataclass(frozen=True)
@@ -271,11 +279,44 @@ class TestFlightRunner:
         )
 
     def _build_high_rate(self) -> Any:
-        """M2: build the frame-to-frame VisualFrameTracker. Reuses an existing
-        bundle patch extractor when one is present (patch/faiss modes); otherwise
-        falls back to the tracker's lazy default backbone. Only built when ON."""
+        """M2: build the frame-to-frame high-rate tracker. Two backends:
+
+        * ``"patch"`` (default) -> :class:`VisualFrameTracker` (DINOv3 patch-grid
+          correlation). Reuses an existing bundle patch extractor when present
+          (patch/faiss modes); otherwise the tracker's lazy default backbone.
+        * ``"lightglue"`` -> :class:`LightGlueFrameTracker` (SuperPoint+LightGlue
+          keypoint matching, sub-pixel). Reuses the bundle's already-loaded
+          SuperPoint/LightGlue models when a LightGlue matcher is present;
+          otherwise builds them lazily on first use.
+
+        Only built when high_rate is ON; default backend keeps prior behavior."""
         if not self.options.high_rate:
             return None
+        gsd_m = float(self.options.high_rate_gsd_m) if self.options.high_rate_gsd_m else float(
+            self.mosaic.gsd_m
+        )
+
+        if self.options.high_rate_backend == "lightglue":
+            return self._build_high_rate_lightglue(gsd_m)
+        return self._build_high_rate_patch(gsd_m)
+
+    def _build_high_rate_lightglue(self, gsd_m: float) -> Any:
+        """Build the LightGlue frame-to-frame tracker, reusing the bundle's
+        SuperPoint/LightGlue models when an already-loaded matcher is present."""
+        from vns.localization.high_rate.lightglue_frame_tracker import LightGlueFrameTracker
+
+        matcher = getattr(self.matcher_bundle, "lightglue_matcher", None)
+        superpoint = getattr(matcher, "superpoint", None)
+        lightglue = getattr(matcher, "lightglue", None)
+        return LightGlueFrameTracker(
+            match_interval=int(self.options.high_rate_match_interval),
+            gsd_m=gsd_m,
+            superpoint=superpoint,
+            lightglue=lightglue,
+            device="cuda" if self.options.use_gpu else "cpu",
+        )
+
+    def _build_high_rate_patch(self, gsd_m: float) -> Any:
         from vns.localization.high_rate.visual_frame_tracker import (
             _DEFAULT_EXTRACTOR,
             VisualFrameTracker,
@@ -300,9 +341,6 @@ class TestFlightRunner:
             _as_patch_extractor(self.matcher_bundle.patch_extractor)
             or _as_patch_extractor(self.matcher_bundle.extractor)
             or _DEFAULT_EXTRACTOR
-        )
-        gsd_m = float(self.options.high_rate_gsd_m) if self.options.high_rate_gsd_m else float(
-            self.mosaic.gsd_m
         )
         return VisualFrameTracker(extractor, gsd_m=gsd_m)
 
