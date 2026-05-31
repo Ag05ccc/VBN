@@ -39,6 +39,7 @@ from atlas.tiles.utils import tile_count_for_bbox, meters_per_pixel
 from vns.evaluation.metrics import summarize_errors
 from vns.runtime.test_flight import TestFlightOptions, TestFlightRunner
 from vns.core.config import list_config_profiles, load_config, resolve_config_path
+from vns.core.geo import haversine_m
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
@@ -712,6 +713,24 @@ def _route_config_aoi_error(
     )
 
 
+def _true_path_length_m(events: list[dict]) -> float:
+    """Cumulative length (m) of the TRUE flight path flown so far: sum of
+    haversine distances between consecutive events' true positions. Every event
+    (low-rate, coast, held) carries a true_position, so this tracks the full
+    distance travelled regardless of matcher status."""
+    total = 0.0
+    prev: tuple[float, float] | None = None
+    for event in events:
+        tp = event.get("true_position")
+        if not tp or tp.get("lat") is None or tp.get("lon") is None:
+            continue
+        cur = (float(tp["lat"]), float(tp["lon"]))
+        if prev is not None:
+            total += haversine_m(prev[0], prev[1], cur[0], cur[1])
+        prev = cur
+    return total
+
+
 def _metrics_from_event_dicts(events: list[dict], elapsed_s: float | None = None) -> dict:
     errors = [float(event["error_m"]) for event in events if event.get("error_m") is not None]
     skipped = sum(1 for event in events if str(event.get("status", "")).startswith("skipped"))
@@ -747,6 +766,7 @@ def _metrics_from_event_dicts(events: list[dict], elapsed_s: float | None = None
         "under_100m_pct": summary.under_100m_pct,
         "under_300m_pct": summary.under_300m_pct,
         "fps": finite(summary.fps),
+        "path_length_m": finite(_true_path_length_m(events)),
     }
 
 
@@ -3972,6 +3992,7 @@ def make_html(db_path: str) -> str:
   <h3>Live Metrics</h3>
   <div class="metric">Status: <b id="flight-status">idle</b> <span id="flight-fused-pill" class="pill raw" style="display:none;">raw</span></div>
   <div class="metric">Frame: <b id="flight-frame">-</b></div>
+  <div class="metric" title="Cumulative length of the true flight path flown so far (sum of distances between consecutive true positions).">Path flown: <b id="flight-path-len">-</b></div>
   <div class="metric">Tile zoom: <b id="flight-zoom">-</b></div>
   <div class="metric">Schedule: <b id="flight-schedule">-</b></div>
   <div class="metric">Uncertainty: <b id="flight-uncert">-</b></div>
@@ -4534,6 +4555,8 @@ function updateFlightState(data) {{
   document.getElementById('flight-mean').textContent = formatMeters(metrics.mean_error_m);
   document.getElementById('flight-cep50').textContent = formatMeters(metrics.cep50_m);
   document.getElementById('flight-cep90').textContent = formatMeters(metrics.cep90_m);
+  var pathEl = document.getElementById('flight-path-len');
+  if (pathEl) pathEl.textContent = formatMeters(metrics.path_length_m);
   document.getElementById('eg-max').textContent = formatMeters(metrics.max_error_m);
   document.getElementById('eg-mean').textContent = formatMeters(metrics.mean_error_m);
   renderStatsMetrics(metrics);
@@ -4587,7 +4610,7 @@ function resetFlightStats() {{
     var el = document.getElementById(id); if (el) el.textContent = '0';
   }});
   // Live-metrics block (flight panel).
-  ['flight-frame', 'flight-schedule', 'flight-uncert', 'flight-fps',
+  ['flight-frame', 'flight-path-len', 'flight-schedule', 'flight-uncert', 'flight-fps',
    'flight-match-inl', 'flight-qkp', 'flight-cand', 'flight-error',
    'flight-mean', 'flight-cep50', 'flight-cep90'].forEach(function(id) {{
     var el = document.getElementById(id); if (el) el.textContent = '-';
