@@ -436,6 +436,15 @@ class LightGlueFrameTracker:
         missing ``lightglue`` package surfaces as a clear ImportError.
         """
         if self.superpoint is not None and self.lightglue is not None:
+            # Provided (e.g. bundle) models: sync our device to where the weights
+            # actually live and put LightGlue on the same device as SuperPoint, so
+            # inputs + extracted features all match (avoids CPU/CUDA mismatch).
+            try:
+                dev = next(self.superpoint.parameters()).device
+                self._device = str(dev)
+                self.lightglue = self.lightglue.to(dev)
+            except StopIteration:
+                pass
             return
         import torch
         from lightglue import LightGlue, SuperPoint
@@ -454,7 +463,11 @@ class LightGlueFrameTracker:
 
         if gray.dtype != np.float32:
             gray = gray.astype(np.float32) / 255.0
-        tensor = torch.from_numpy(gray)[None, None].to(self._resolved_device())
+        # Move the input to the SAME device as the (possibly externally-provided,
+        # e.g. bundle) SuperPoint weights — otherwise a CUDA model + CPU input
+        # raises "Input type ... and weight type ... should be the same".
+        model_device = next(self.superpoint.parameters()).device
+        tensor = torch.from_numpy(gray)[None, None].to(model_device)
         with torch.no_grad():
             return self.superpoint.extract(tensor)
 
