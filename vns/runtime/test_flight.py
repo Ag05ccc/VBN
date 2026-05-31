@@ -277,9 +277,24 @@ class TestFlightRunner:
             VisualFrameTracker,
         )
 
+        def _as_patch_extractor(cand: Any) -> Any:
+            # high_rate needs patch TOKENS (.extract_patches). The dinov3_vlad
+            # low-rate path's bundle extractor is a DINOv3VladExtractor (global
+            # VLAD descriptor, no extract_patches) that wraps a real patch
+            # extractor on .patch_extractor — unwrap to that (and reuse its
+            # already-loaded model).
+            if cand is None:
+                return None
+            if hasattr(cand, "extract_patches"):
+                return cand
+            inner = getattr(cand, "patch_extractor", None)
+            if inner is not None and hasattr(inner, "extract_patches"):
+                return inner
+            return None
+
         extractor = (
-            self.matcher_bundle.patch_extractor
-            or self.matcher_bundle.extractor
+            _as_patch_extractor(self.matcher_bundle.patch_extractor)
+            or _as_patch_extractor(self.matcher_bundle.extractor)
             or _DEFAULT_EXTRACTOR
         )
         gsd_m = float(self.options.high_rate_gsd_m) if self.options.high_rate_gsd_m else float(
