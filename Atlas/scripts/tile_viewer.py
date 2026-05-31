@@ -3816,11 +3816,20 @@ async function loadRun(run){
   P=d.points||[]; META=d;
   document.getElementById('meta').textContent=d.dataset+'/'+d.sequence_id+'  z'+d.zoom+'  '+d.n_tiles+' tiles  '+d.n_frames+' frames'+(d.gated?'  [gated]':'')+(d.lightglue_verify?'  [verify]':'');
   if(map){map.remove();}
-  map=L.map('map');
+  const b=d.bbox;
+  const refBounds=L.latLngBounds([[b[0],b[2]],[b[1],b[3]]]);
+  // preferCanvas: fast vector redraw during playback. minZoom: don't allow
+  // zooming out past the region. maxBounds: keep the view near the AOI.
+  map=L.map('map',{preferCanvas:true,minZoom:Math.max(1,d.zoom-5),maxZoom:19,
+    maxBounds:refBounds.pad(1.0),maxBoundsViscosity:0.7});
   L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Esri'}).addTo(map);
-  L.tileLayer('/datatest/tiles/'+encodeURIComponent(run)+'/{z}/{x}/{y}.png',{minNativeZoom:d.zoom,maxNativeZoom:d.zoom,maxZoom:19,opacity:0.97}).addTo(map);
-  const b=d.bbox; map.fitBounds([[b[0],b[2]],[b[1],b[3]]]);
-  L.rectangle([[b[0],b[2]],[b[1],b[3]]],{color:'#2196f3',weight:1,fill:false,dashArray:'4'}).addTo(map);
+  // bounds + noWrap: the reference layer only has z15 tiles for THIS AOI, so
+  // restrict requests to the AOI -- otherwise zoom-out floods the server with
+  // thousands of out-of-region tile requests and freezes the tab.
+  L.tileLayer('/datatest/tiles/'+encodeURIComponent(run)+'/{z}/{x}/{y}.png',
+    {minNativeZoom:d.zoom,maxNativeZoom:d.zoom,maxZoom:19,bounds:refBounds,noWrap:true,opacity:0.97}).addTo(map);
+  map.fitBounds(refBounds);
+  L.rectangle(refBounds,{color:'#2196f3',weight:1,fill:false,dashArray:'4'}).addTo(map);
   L.polyline(P.filter(function(p){return p.gt;}).map(function(p){return p.gt;}),{color:'#00e676',weight:1.5,opacity:0.30}).addTo(map);
   L_.trail=L.polyline([],{color:'#00e676',weight:3,opacity:0.9}).addTo(map);
   L_.err=L.polyline([],{color:'#f44336',weight:1.5,opacity:0.7}).addTo(map);
