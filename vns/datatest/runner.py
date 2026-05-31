@@ -117,6 +117,86 @@ def _inject_trajectory_heading(seq):
     return replace(seq, frames=tuple(out))
 
 
+def _mode_flags(mode: str, cfg: DataTestConfig) -> dict:
+    """TestFlightOptions flag set per VBN-module test mode.
+
+    low_rate : matcher every frame (no fusion/high_rate).
+    high_rate: fusion ON + high_rate ON, low_rate only at frame 0 -> pure
+               frame-to-frame dead-reckoning from one initial fix.
+    fusion   : fusion ON + high_rate coast between periodic low_rate fixes.
+    """
+    if mode == "low_rate":
+        return dict(use_fusion=False, high_rate=False, low_rate_every_n=1)
+    if mode == "high_rate":
+        return dict(use_fusion=True, high_rate=True, high_rate_backend="lightglue",
+                    high_rate_match_interval=5, low_rate_every_n=10 ** 9,
+                    low_rate_run_on_loss=False, fusion_gate_k=8.0)
+    if mode == "fusion":
+        return dict(use_fusion=True, high_rate=True, high_rate_backend="lightglue",
+                    high_rate_match_interval=5, low_rate_every_n=5, fusion_gate_k=8.0)
+    raise ValueError(f"unknown mode {mode!r} (low_rate|high_rate|fusion)")
+
+
+def run_datatest_pipeline(cfg: DataTestConfig, mode: str = "fusion") -> DataTestResult:
+    """Drive the FULL VBN pipeline (low/high/fusion) on real data via TestFlightRunner.
+
+    The dataset's GT track is the pose source (replayed, NOT fed as the estimate);
+    real drone photos are the camera (RealImageFrameSource); the reference is the
+    dataset's own satellite ortho (build_reference_db). GPS is only the initial
+    seed + the error answer-key. Uses the additive TestFlightOptions seam
+    (external_trajectory / external_frame_source / cfg_override) so the synthetic
+    Map path stays byte-identical.
+    """
+    from vns.benchmark.flight_compare import flight_metrics
+    from vns.datasets.base import frames_to_nav_states
+    from vns.runtime.test_flight import TestFlightOptions, TestFlightRunner
+    from vns.simulation.frame_source import RealImageFrameSource
+
+    adapter = _build_adapter(cfg.dataset, cfg.dataset_root)
+    seq = _select_sequence(adapter.load_sequences(), cfg.sequence_id)
+    if cfg.sequence_id is None:
+        cfg.sequence_id = seq.sequence_id
+    seq = _subset_frames(seq, cfg)
+    if cfg.derive_heading:
+        seq = _inject_trajectory_heading(seq)
+
+    refdb = build_reference_db(cfg, seq)
+    poses = frames_to_nav_states(
+        seq.frames, default_alt_m=cfg.default_alt_m,
+        source=f"datatest:{cfg.dataset}:{seq.sequence_id}",
+    )
+    frame_source = RealImageFrameSource([f.image_path for f in seq.frames])
+
+    opts = TestFlightOptions(
+        cfg_override=refdb.cfg_dict,
+        external_trajectory=tuple(poses),
+        external_frame_source=frame_source,
+        matcher=cfg.matcher,
+        fov_deg=cfg.fov_deg,
+        search_radius_m=cfg.search_radius_m,
+        lightglue_verify=cfg.lightglue_verify,
+        match_gsd=cfg.match_gsd,
+        high_rate_gsd_m=cfg.high_rate_gsd_m,
+        use_gpu=True,
+        **_mode_flags(mode, cfg),
+    )
+    runner = TestFlightRunner(opts)
+    events = list(runner.iter_events())
+    metrics = flight_metrics(events, elapsed_s=0.0, false_lock_threshold_m=cfg.false_lock_threshold_m)
+
+    cfg.result_json.parent.mkdir(parents=True, exist_ok=True)
+    _write_replay_json(cfg, seq, refdb, metrics, events)
+    logger.info("DataTest pipeline mode=%s: CEP50=%s held=%s", mode,
+                metrics.get("cep50_m"), metrics.get("held_rate"))
+    return DataTestResult(
+        dataset=cfg.dataset, sequence_id=seq.sequence_id, n_tiles=refdb.n_tiles,
+        n_frames=len(seq.frames), evaluated_frames=metrics.get("evaluated_frames"),
+        cep50_m=metrics.get("cep50_m"), cep90_m=metrics.get("cep90_m"),
+        held_rate=metrics.get("held_rate"), passed=True, bbox=refdb.bbox,
+        result_json=cfg.result_json, suite=None, events=events,
+    )
+
+
 def _write_replay_json(cfg: DataTestConfig, seq, refdb, per_seq: dict, events: list) -> Path:
     """Dump a lightweight per-frame replay file the Atlas DataTest tab consumes.
 

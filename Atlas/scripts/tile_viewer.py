@@ -3785,9 +3785,10 @@ class DataTestRunSession:
     def _run(self, payload: dict) -> None:
         try:
             from vns.datatest.inspect import config_for
-            from vns.datatest.runner import run_datatest
+            from vns.datatest.runner import run_datatest, run_datatest_pipeline
 
             mf = payload.get("max_frames")
+            mode = str(payload.get("mode", "low_rate"))
             cfg = config_for(
                 payload.get("dataset"),
                 payload.get("seq"),
@@ -3797,8 +3798,10 @@ class DataTestRunSession:
                 lightglue_verify=bool(payload.get("lightglue_verify", False)),
                 max_frames=(int(mf) if mf else None),
             )
-            self._set("running", "building reference DB + matching (can take minutes)…")
-            res = run_datatest(cfg)
+            self._set("running", f"{mode}: building reference + running (can take minutes)…")
+            # low_rate = matcher-only (proven gate path); high_rate/fusion = full
+            # pipeline via TestFlightRunner (additive real-data seam).
+            res = run_datatest(cfg) if mode == "low_rate" else run_datatest_pipeline(cfg, mode)
             cep = None if res.cep50_m is None else round(res.cep50_m)
             self._set(
                 "done",
@@ -3848,7 +3851,8 @@ __NAV__
      <span class="lab">Dataset</span><select id="dssel"></select>
      <span class="lab">Part</span><select id="partsel"></select></div>
    <div class="row" id="run-panel">
-     <button id="runbtn">&#9654; Run low_rate</button>
+     <button id="runbtn">&#9654; Run</button>
+     <select id="r-mode" style="flex:0" title="VBN module to test"><option value="low_rate">low_rate</option><option value="high_rate">high_rate</option><option value="fusion">fusion</option></select>
      <select id="r-matcher" style="flex:0"><option value="faiss">faiss</option><option value="lightglue">lightglue</option></select>
      <label class="lab"><input type="checkbox" id="r-gate" checked> gate</label>
      <label class="lab"><input type="checkbox" id="r-verify"> verify</label>
@@ -3989,7 +3993,7 @@ function pollRun(){
 }
 $('runbtn').onclick=function(){
   if(!DS||!PART){$('run-status').textContent='select a dataset/part first';return;}
-  const body={dataset:DS,seq:PART,matcher:$('r-matcher').value,
+  const body={dataset:DS,seq:PART,mode:$('r-mode').value,matcher:$('r-matcher').value,
     use_gate:$('r-gate').checked,lightglue_verify:$('r-verify').checked};
   const mf=$('r-maxframes').value; if(mf) body.max_frames=parseInt(mf);
   $('runbtn').disabled=true; $('run-status').textContent='starting…';

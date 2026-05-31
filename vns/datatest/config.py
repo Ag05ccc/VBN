@@ -74,6 +74,10 @@ class DataTestConfig:
     max_cep90_m: float | None = None  # None -> sanity-only grading (finite CEP)
     lightglue_verify: bool = False
     match_gsd: bool = False
+    # high_rate frame-to-frame tracker ground-sampling (m/px) for the real query
+    # frame; None -> the tracker derives it. (Real drone-frame GSD differs from the
+    # reference mosaic GSD -- a documented tuning knob.)
+    high_rate_gsd_m: float | None = None
     # LightGlue-verify reranks the top-N FAISS candidates by geometric inliers and
     # refines the winner sub-tile. N must be deep enough to contain the correct
     # tile (recall@5 is low cross-domain) -> default 20, with a wider search radius.

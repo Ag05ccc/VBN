@@ -127,6 +127,16 @@ class TestFlightOptions:
     # For the "lightglue" backend: match frames this many apart (in-between
     # frames coast on a constant-velocity extrapolation). 1 = every pair.
     high_rate_match_interval: int = 5
+    # --- DataTest real-data seam (ALL default -> synthetic path byte-identical) ---
+    # When set, iter_events replays THIS trajectory (the dataset's GT track, as
+    # NavigationState objects) instead of synthesizing a route, and
+    # external_frame_source serves the query frames (real drone photos) for both
+    # the low-rate matcher and the high-rate coast tracker. cfg_override lets the
+    # runner consume a pre-built config dict (the DataTest reference-DB config)
+    # instead of loading a named profile from disk. Empty/None -> unchanged.
+    external_trajectory: tuple = ()
+    external_frame_source: Any = None
+    cfg_override: Any = None
 
 
 @dataclass(frozen=True)
@@ -181,8 +191,13 @@ class TestFlightRunner:
 
     def __init__(self, options: TestFlightOptions) -> None:
         self.options = options
-        self.config_path = resolve_config_path(options.config)
-        self.cfg = _apply_tile_zoom_override(load_config(self.config_path), options.tile_zoom)
+        if options.cfg_override is not None:
+            # DataTest path: consume a pre-built reference-DB config dict directly.
+            self.config_path = "datatest"
+            self.cfg = options.cfg_override
+        else:
+            self.config_path = resolve_config_path(options.config)
+            self.cfg = _apply_tile_zoom_override(load_config(self.config_path), options.tile_zoom)
         self.db = TileDatabase(self.cfg["database"]["path"])
         self.mosaic = self._load_mosaic()
         self.camera = CameraModel(
@@ -198,7 +213,11 @@ class TestFlightRunner:
             alt_ft=options.alt_ft,
             duration_margin=options.duration_margin,
         )
-        self.sim_bundle = self._build_simulation_bundle()
+        # DataTest replays an external GT trajectory, so the synthetic route
+        # bundle is unused there (skip building it).
+        self.sim_bundle = (
+            None if self.options.external_trajectory else self._build_simulation_bundle()
+        )
         self.matcher_bundle = build_matcher_bundle(
             self.cfg,
             self.mosaic,
@@ -346,14 +365,25 @@ class TestFlightRunner:
 
     def iter_events(self) -> Iterable[TestFlightEvent]:
         """Yield one runtime event per simulated camera frame."""
-        trajectory = self.sim_bundle.runner.run_route(
-            self.sim_bundle.waypoints,
-            max_duration_s=self.sim_bundle.duration_s,
-            record_every_n=self.sim_bundle.record_every_n,
-        )
+        if self.options.external_trajectory:
+            # DataTest: replay the dataset's GT track (NavigationState list).
+            trajectory = list(self.options.external_trajectory)
+            ms_lat = trajectory[0].lat if trajectory else 0.0
+            ms_lon = trajectory[0].lon if trajectory else 0.0
+            fs = self.options.external_frame_source
+            if fs is not None and hasattr(fs, "reset"):
+                fs.reset()  # cursor-based real-frame source -> start at frame 0
+        else:
+            trajectory = self.sim_bundle.runner.run_route(
+                self.sim_bundle.waypoints,
+                max_duration_s=self.sim_bundle.duration_s,
+                record_every_n=self.sim_bundle.record_every_n,
+            )
+            ms_lat = self.sim_bundle.waypoints[0][0]
+            ms_lon = self.sim_bundle.waypoints[0][1]
         match_state = FrameMatchState(
-            last_good_lat=self.sim_bundle.waypoints[0][0],
-            last_good_lon=self.sim_bundle.waypoints[0][1],
+            last_good_lat=ms_lat,
+            last_good_lon=ms_lon,
             last_good_t_sec=trajectory[0].t_sec if trajectory else 0.0,
         )
         frame_options = FrameMatchOptions(
@@ -402,7 +432,8 @@ class TestFlightRunner:
                     match_state=match_state,
                     # M6: route frame production through the realism source ONLY when
                     # camera_realism is ON. OFF -> None -> the frozen camera.render path.
-                    frame_source=(self.frame_source if self.options.camera_realism else None),
+                    # DataTest: external_frame_source (real photos) takes precedence.
+                    frame_source=self._active_frame_source(),
                 )
                 event = self._event_from_output(
                     output, state=state, frame_index=i, total_frames=len(trajectory)
@@ -506,10 +537,27 @@ class TestFlightRunner:
         (reduces to 0 for a due-north leg). ``None`` -> 0 (identity)."""
         return -float(heading_deg) if heading_deg is not None else 0.0
 
+    def _active_frame_source(self) -> Any:
+        """Frame source for the low-rate match_frame call: the DataTest real-frame
+        source when set, else the M6 realism source only when camera_realism is ON
+        (else None -> the frozen camera.render path, byte-identical to the golden)."""
+        if self.options.external_frame_source is not None:
+            return self.options.external_frame_source
+        return self.frame_source if self.options.camera_realism else None
+
+    @staticmethod
+    def _as_nav_state(state: Any) -> Any:
+        from vns.communication.messages import NavigationState
+
+        return state if isinstance(state, NavigationState) else NavigationState.from_sim_state(state)
+
     def _render_for_pose(self, state: Any) -> Any:
         """Render one frame for a pose, via the M6 frame source when realism is ON
         (so coast frames get the same realism as low-rate frames) or the plain
         camera render otherwise."""
+        if self.options.external_frame_source is not None:
+            # DataTest: serve the real captured frame for this coast pose.
+            return self.options.external_frame_source.get_frame(self._as_nav_state(state))
         if self.options.camera_realism and self.frame_source is not None:
             from vns.communication.messages import NavigationState
 
