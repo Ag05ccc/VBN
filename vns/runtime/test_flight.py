@@ -219,6 +219,10 @@ class TestFlightRunner:
         self.frame_source = self._build_frame_source()  # M6 (passed only when camera_realism)
         self.autopilot = self._build_autopilot()        # M4-send (built, never connected)
         self.high_rate = self._build_high_rate()        # M2 (None unless high_rate ON)
+        # M2: the most recent frame rendered for a high-rate coast pose. Stays None
+        # when high_rate is OFF (coast renders nothing) so coast camera_frame_b64
+        # remains None on the golden-identity path.
+        self._last_coast_frame: Any = None
 
     def _build_frame_source(self) -> Any:
         """M6: a MapSynthFrameSource over the SAME mosaic+camera. With realism OFF
@@ -434,6 +438,9 @@ class TestFlightRunner:
         coast frame after a fix returns 'initializing' (a held predict) and
         subsequent frames return a real relative-motion measurement."""
         frame = self._render_for_pose(state)
+        # M2: stash the rendered coast frame so _coast_event can surface it on the
+        # Atlas camera panel (which would otherwise go blank while high_rate coasts).
+        self._last_coast_frame = frame
         prior = fusion.state if fusion is not None else None
         measurement = self.high_rate.update(frame, timestamp_s=float(state.t_sec), prior_state=prior)
         if fusion is not None:
@@ -476,6 +483,18 @@ class TestFlightRunner:
         SKIPPED — the fused state coasts on dead-reckoning."""
         from vns.core.geo import haversine_m
 
+        # M2: when high_rate is ON, the coast branch renders a frame for the
+        # VisualFrameTracker. Surface it on the camera panel so it does not go
+        # blank while coasting. When high_rate is OFF nothing was rendered
+        # (_last_coast_frame stays None) -> camera_frame_b64 stays None (golden).
+        frame_b64 = None
+        frame_format = None
+        if self.options.include_frames and self._last_coast_frame is not None:
+            frame_format = self.options.frame_format
+            frame_b64 = encode_frame_b64(self._last_coast_frame, image_format=frame_format)
+        # Consume the stash so a stale coast frame can never leak forward.
+        self._last_coast_frame = None
+
         fused = fusion.state
         est = None
         err = None
@@ -513,6 +532,8 @@ class TestFlightRunner:
             estimated_footprint=est_footprint,
             error_m=err,
             candidates=[],
+            camera_frame_b64=frame_b64,
+            camera_frame_format=frame_format,
             zoom=int(self.mosaic.zoom) if getattr(self.mosaic, "zoom", None) is not None else None,
             uncertainty_m=fused.uncertainty_m,
             low_rate_ran=False,

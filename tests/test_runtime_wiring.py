@@ -195,6 +195,64 @@ def test_high_rate_on_runs_end_to_end_with_finite_fused_output(tmp_path):
     ), "no coast frame produced a finite fused position"
 
 
+# --- (c2) coast camera frame: ON shows the rendered frame, OFF stays None ---
+
+
+def test_high_rate_on_coast_events_carry_camera_frame(tmp_path):
+    """M2: when high_rate is ON, the coast branch renders a frame for the visual
+    tracker; that frame must be surfaced on the event (camera_frame_b64 != None)
+    so the Atlas camera panel does not go blank while coasting."""
+    config_path = _runtime_config(tmp_path)
+    runner = TestFlightRunner(
+        _base_options(
+            config_path,
+            tmp_path,
+            duration_s=6.0,
+            record_hz=2.0,
+            use_fusion=True,
+            low_rate_every_n=3,
+            high_rate=True,
+        )
+    )
+    runner.high_rate.patch_extractor = _FakeGridExtractor()
+
+    events = list(runner.iter_events())
+    coast = [e for e in events if e.status == "coast_predicted"]
+    assert coast, "scheduler never coasted -> nothing to assert"
+    # include_frames is ON (default in _base_options) so each coast frame must
+    # carry the high_rate-rendered frame, with the matching format and no matcher.
+    for event in coast:
+        assert event.camera_frame_b64 is not None, "coast frame missing camera_frame_b64"
+        assert len(event.camera_frame_b64) > 0
+        assert event.camera_frame_format == runner.options.frame_format
+        assert event.matcher_debug is None  # no matcher ran on coast
+
+
+def test_high_rate_off_coast_events_keep_camera_frame_none(tmp_path):
+    """Golden-identity: with high_rate OFF the coast branch renders nothing, so
+    coast events MUST keep camera_frame_b64 None even with include_frames ON."""
+    config_path = _runtime_config(tmp_path)
+    runner = TestFlightRunner(
+        _base_options(
+            config_path,
+            tmp_path,
+            duration_s=6.0,
+            record_hz=2.0,
+            use_fusion=True,
+            low_rate_every_n=3,
+            high_rate=False,
+        )
+    )
+    assert runner.high_rate is None
+
+    events = list(runner.iter_events())
+    coast = [e for e in events if e.status == "coast_predicted"]
+    assert coast, "scheduler never coasted -> nothing to assert"
+    for event in coast:
+        assert event.camera_frame_b64 is None, "high_rate OFF leaked a coast frame"
+        assert event.camera_frame_format is None
+
+
 # --- (d) autopilot_inject ON with no connection is a no-op -----------------
 
 

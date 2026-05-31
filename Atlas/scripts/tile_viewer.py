@@ -3054,6 +3054,18 @@ __NAV__
 var map = L.map('map').setView([__CENTER_LAT__, __CENTER_LON__], 14);
 L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
   { maxZoom: 19, attribution: 'Tiles &copy; Esri' }).addTo(map);
+// Estimate-source legend: HIGH (high_rate coast) vs LOW (low_rate fix).
+var estLegend = L.control({ position: 'bottomleft' });
+estLegend.onAdd = function() {
+  var d = L.DomUtil.create('div', 'est-legend');
+  d.style.cssText = 'background:rgba(7,16,20,0.82);color:#e8eef2;padding:6px 9px;' +
+    'border-radius:6px;font:12px sans-serif;line-height:1.5;box-shadow:0 1px 4px rgba(0,0,0,0.5);';
+  d.innerHTML =
+    '<div><span style="color:#ff9800;">&#9679;</span> HIGH (high_rate)</div>' +
+    '<div><span style="color:#00e5ff;">&#9632;</span> LOW (low_rate)</div>';
+  return d;
+};
+estLegend.addTo(map);
 var customTiles = L.tileLayer('/tiles/{z}/{x}/{y}.png', {
   maxZoom: 19, minZoom: __MIN_TILE_ZOOM__, maxNativeZoom: __MAX_TILE_ZOOM__,
   tms: false, opacity: 0.95, attribution: 'VNS Tiles'
@@ -3096,6 +3108,22 @@ function markerIcon(color) {
     html: '<div style="width:14px;height:14px;border-radius:50%;background:' + color +
       ';border:2px solid #111;box-shadow:0 0 0 2px rgba(255,255,255,0.75);"></div>',
     iconSize: [18, 18], iconAnchor: [9, 9] });
+}
+// Square marker for the low-rate estimate (distinct from the round high-rate one).
+function squareIcon(color) {
+  return L.divIcon({ className: '',
+    html: '<div style="width:13px;height:13px;background:' + color +
+      ';border:2px solid #111;box-shadow:0 0 0 2px rgba(255,255,255,0.75);"></div>',
+    iconSize: [18, 18], iconAnchor: [9, 9] });
+}
+// Who produced this estimate? 'high' = high_rate coast prediction; 'low' = low_rate fix.
+var EST_SOURCE_COLORS = { high: '#ff9800', low: '#00e5ff' };
+function estimateSource(ev) {
+  if (ev.status === 'coast_predicted' || ev.low_rate_ran === false ||
+      ev.schedule_reason === 'coast') {
+    return 'high';
+  }
+  return 'low';
 }
 function tileBounds(lat, lon, z) {
   var n = Math.pow(2, z);
@@ -3215,21 +3243,33 @@ function drawFlightEvent(ev) {
   }
   if (ev.estimated_position) {
     var e = [ev.estimated_position.lat, ev.estimated_position.lon];
-    if (!estimatedMarker) estimatedMarker = L.marker(e, { icon: markerIcon('#ff5252') }).addTo(map).bindTooltip('VBN');
-    else estimatedMarker.setLatLng(e);
+    // Style the estimate marker by SOURCE: HIGH (high_rate coast) = orange
+    // circle; LOW (low_rate fix) = cyan square. Recreate each frame so the
+    // shape can switch with the source.
+    var estSrc = estimateSource(ev);
+    var estCol = EST_SOURCE_COLORS[estSrc];
+    if (estimatedMarker) map.removeLayer(estimatedMarker);
+    if (estSrc === 'high') {
+      estimatedMarker = L.circleMarker(e, { radius: 7, color: '#111', weight: 2,
+        fillColor: estCol, fillOpacity: 0.95 }).addTo(map).bindTooltip('HIGH (high_rate coast)');
+    } else {
+      estimatedMarker = L.marker(e, { icon: squareIcon(estCol) }).addTo(map).bindTooltip('LOW (low_rate fix)');
+    }
     if (ev.true_position) {
       if (errorLine) map.removeLayer(errorLine);
       errorLine = L.polyline([[ev.true_position.lat, ev.true_position.lon], e],
-        { color: '#ff5252', weight: 2, dashArray: '5,5' }).addTo(map);
+        { color: estCol, weight: 2, dashArray: '5,5' }).addTo(map);
     }
   } else if (estimatedMarker) {
     map.removeLayer(estimatedMarker); estimatedMarker = null;
     if (errorLine) { map.removeLayer(errorLine); errorLine = null; }
   }
   if (ev.estimated_footprint && ev.estimated_footprint.length) {
+    // Tint the matched footprint to match the estimate source.
+    var efCol = EST_SOURCE_COLORS[estimateSource(ev)];
     var ef = ev.estimated_footprint.map(function(p) { return [p.lat, p.lon]; });
     if (estimatedFootprintLayer) map.removeLayer(estimatedFootprintLayer);
-    estimatedFootprintLayer = L.polygon(ef, { color: '#ff52aa', weight: 2, fillColor: '#ff52aa', fillOpacity: 0.12 })
+    estimatedFootprintLayer = L.polygon(ef, { color: efCol, weight: 2, fillColor: efCol, fillOpacity: 0.12 })
       .addTo(map).bindTooltip('matched camera footprint');
   } else if (estimatedFootprintLayer) {
     map.removeLayer(estimatedFootprintLayer); estimatedFootprintLayer = null;
@@ -3993,6 +4033,19 @@ def make_html(db_path: str) -> str:
 <script>
 var map = L.map('map').setView([{center_lat}, {center_lon}], 3);
 
+// Estimate-source legend: HIGH (high_rate coast) vs LOW (low_rate fix).
+var estLegend = L.control({{ position: 'bottomleft' }});
+estLegend.onAdd = function() {{
+  var d = L.DomUtil.create('div', 'est-legend');
+  d.style.cssText = 'background:rgba(7,16,20,0.82);color:#e8eef2;padding:6px 9px;' +
+    'border-radius:6px;font:12px sans-serif;line-height:1.5;box-shadow:0 1px 4px rgba(0,0,0,0.5);';
+  d.innerHTML =
+    '<div><span style="color:#ff9800;">&#9679;</span> HIGH (high_rate)</div>' +
+    '<div><span style="color:#00e5ff;">&#9632;</span> LOW (low_rate)</div>';
+  return d;
+}};
+estLegend.addTo(map);
+
 // Base layers: switch freely between online map and online satellite.
 var osm = L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
   maxZoom: 19, attribution: '&copy; OSM'
@@ -4733,25 +4786,37 @@ function drawFlightEvent(ev) {{
 
   if (ev.estimated_position) {{
     var estLatLng = [ev.estimated_position.lat, ev.estimated_position.lon];
-    if (!estimatedMarker) {{
-      estimatedMarker = L.marker(estLatLng, {{ icon: markerIcon('#ff5252') }}).addTo(map).bindTooltip('VBN');
+    // Style the estimate marker by its SOURCE so the operator sees at a glance
+    // who produced it: HIGH (high_rate coast) = orange circle; LOW (low_rate
+    // fix) = cyan square. Recreate each frame so the shape can switch.
+    var estSrc = estimateSource(ev);
+    var estCol = EST_SOURCE_COLORS[estSrc];
+    if (estimatedMarker) map.removeLayer(estimatedMarker);
+    if (estSrc === 'high') {{
+      estimatedMarker = L.circleMarker(estLatLng, {{
+        radius: 7, color: '#111', weight: 2, fillColor: estCol, fillOpacity: 0.95
+      }}).addTo(map).bindTooltip('HIGH (high_rate coast)');
     }} else {{
-      estimatedMarker.setLatLng(estLatLng);
+      estimatedMarker = L.marker(estLatLng, {{ icon: squareIcon(estCol) }})
+        .addTo(map).bindTooltip('LOW (low_rate fix)');
     }}
     if (ev.true_position) {{
       if (errorLine) map.removeLayer(errorLine);
       errorLine = L.polyline(
         [[ev.true_position.lat, ev.true_position.lon], estLatLng],
-        {{ color: '#ff5252', weight: 2, dashArray: '5,5' }}
+        {{ color: estCol, weight: 2, dashArray: '5,5' }}
       ).addTo(map);
     }}
   }}
 
   if (ev.estimated_footprint && ev.estimated_footprint.length) {{
+    // Tint the matched footprint to match the estimate source (orange on coast,
+    // cyan on fix) so the footprint also signals who produced it.
+    var efCol = EST_SOURCE_COLORS[estimateSource(ev)];
     var estimatedFootprint = ev.estimated_footprint.map(function(p) {{ return [p.lat, p.lon]; }});
     if (estimatedFootprintLayer) map.removeLayer(estimatedFootprintLayer);
     estimatedFootprintLayer = L.polygon(estimatedFootprint, {{
-      color: '#ff52aa', weight: 2, fillColor: '#ff52aa', fillOpacity: 0.12
+      color: efCol, weight: 2, fillColor: efCol, fillOpacity: 0.12
     }}).addTo(map).bindTooltip('matched camera footprint');
   }}
 
@@ -4897,6 +4962,29 @@ function markerIcon(color) {{
     iconSize: [18, 18],
     iconAnchor: [9, 9]
   }});
+}}
+
+// Square (low-rate) estimate marker — visually distinct from the round
+// high-rate coast marker.
+function squareIcon(color) {{
+  return L.divIcon({{
+    className: '',
+    html: '<div style="width:13px;height:13px;background:' + color +
+      ';border:2px solid #111;box-shadow:0 0 0 2px rgba(255,255,255,0.75);"></div>',
+    iconSize: [18, 18],
+    iconAnchor: [9, 9]
+  }});
+}}
+
+// Who produced this estimate? 'high' = high_rate coast prediction (no real
+// relocalization this frame); 'low' = low_rate absolute fix (matcher ran).
+var EST_SOURCE_COLORS = {{ high: '#ff9800', low: '#00e5ff' }};
+function estimateSource(ev) {{
+  if (ev.status === 'coast_predicted' || ev.low_rate_ran === false ||
+      ev.schedule_reason === 'coast') {{
+    return 'high';
+  }}
+  return 'low';
 }}
 
 function formatMeters(value) {{
