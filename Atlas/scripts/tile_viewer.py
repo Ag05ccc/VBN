@@ -5843,13 +5843,27 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
+    def handle_one_request(self):
+        # A client (browser) that navigates away / refreshes / scrubs fast aborts
+        # in-flight requests, so a response write hits a closed socket. That is a
+        # benign client disconnect, not a server fault -- swallow it instead of
+        # letting ThreadingHTTPServer log a BrokenPipeError traceback per abort
+        # (frequent now that the DataTest replay fires one image request per seek).
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
     def _json_response(self, data, code=200):
         body = json.dumps(data).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", len(body))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", len(body))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def log_message(self, format, *args):
         pass
