@@ -1448,6 +1448,7 @@ def _nav_bar_html(active: str) -> str:
         ("map", "/", "Map"),
         ("dataset", "/dataset", "Dataset"),
         ("replay", "/replay", "Replay"),
+        ("datatest", "/datatest", "DataTest"),
         ("tests", "/tests", "Test Dashboard"),
         ("backend", "/backend", "Backend Monitor"),
     )
@@ -3656,6 +3657,208 @@ setTimeout(function() { map.invalidateSize(); drawScheduleStrip(); drawErrorCurv
 </html>"""
 
 
+# ---------------------------------------------------------------------------
+# DataTest replay (real-flight replay of open-source aerial datasets)
+# ---------------------------------------------------------------------------
+DATATEST_DIR = REPO_ROOT / "data" / "datatest"
+_datatest_cache: dict[str, dict] = {}
+
+
+def _datatest_run_dir(run: str) -> Path | None:
+    """Resolve a DataTest run name to its dir (guards against path traversal)."""
+    if not run or "/" in run or "\\" in run or run.startswith("."):
+        return None
+    d = DATATEST_DIR / run
+    return d if (d / "datatest_replay.json").exists() else None
+
+
+def _datatest_payload(run: str) -> dict | None:
+    d = _datatest_run_dir(run)
+    if d is None:
+        return None
+    jp = d / "datatest_replay.json"
+    key = str(jp)
+    try:
+        mtime = jp.stat().st_mtime
+    except OSError:
+        return None
+    cached = _datatest_cache.get(key)
+    if cached is None or cached.get("_mtime") != mtime:
+        try:
+            payload = json.loads(jp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        payload["_mtime"] = mtime
+        _datatest_cache[key] = payload
+    return _datatest_cache[key]
+
+
+def datatest_runs_response() -> dict:
+    """List available DataTest runs (each = one replayable real-flight)."""
+    runs: list[dict] = []
+    if DATATEST_DIR.exists():
+        for jp in sorted(DATATEST_DIR.glob("*/datatest_replay.json")):
+            try:
+                d = json.loads(jp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            runs.append({
+                "run": d.get("run", jp.parent.name),
+                "dataset": d.get("dataset"),
+                "sequence_id": d.get("sequence_id"),
+                "zoom": d.get("zoom"),
+                "gated": d.get("gated"),
+                "lightglue_verify": d.get("lightglue_verify"),
+                "n_frames": d.get("n_frames"),
+                "n_tiles": d.get("n_tiles"),
+                "cep50_m": d.get("cep50_m"),
+                "cep90_m": d.get("cep90_m"),
+                "held_rate": d.get("held_rate"),
+            })
+    return {"runs": runs}
+
+
+def datatest_replay_response(run: str) -> tuple[dict, int]:
+    """Return a run's per-frame replay data (image paths stripped; fetched lazily)."""
+    payload = _datatest_payload(run)
+    if payload is None:
+        return {"error": "DataTest run not found."}, 404
+    out = {k: v for k, v in payload.items() if k not in ("_mtime", "points")}
+    out["points"] = [
+        {k: v for k, v in p.items() if k != "image"} for p in payload.get("points", [])
+    ]
+    return out, 200
+
+
+def datatest_frame_path(run: str, i: int) -> Path | None:
+    """Resolve the on-disk drone photo for frame ``i`` of a run."""
+    payload = _datatest_payload(run)
+    if payload is None:
+        return None
+    pts = payload.get("points", [])
+    if i < 0 or i >= len(pts):
+        return None
+    img = pts[i].get("image")
+    if not img:
+        return None
+    p = Path(img)
+    if not p.is_absolute():
+        p = REPO_ROOT / img
+    return p if p.exists() else None
+
+
+def datatest_tile_path(run: str, z: int, x: int, y: int) -> Path | None:
+    d = _datatest_run_dir(run)
+    if d is None:
+        return None
+    p = d / "tiles" / str(z) / str(x) / f"{y}.png"
+    return p if p.exists() else None
+
+
+def make_datatest_html() -> str:
+    """Replay page: fly a real dataset frame-by-frame (photo = camera feed),
+    GT vs DataTest estimate live on the dataset's own satellite tiles."""
+    return ("""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>DataTest Replay</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+ html,body{margin:0;height:100%;background:#0a1016;color:#cfe3ec;
+   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+ #wrap{display:flex;height:calc(100vh - 34px)}
+ #map{flex:1 1 60%}
+ #side{flex:0 0 40%;max-width:540px;display:flex;flex-direction:column;gap:8px;padding:10px;overflow:auto;background:#0a1016}
+ #cam{width:100%;border:1px solid #16303d;background:#000;border-radius:4px}
+ select,button{background:#0e1d28;color:#cfe3ec;border:1px solid #16303d;border-radius:4px;padding:4px 8px;font:inherit}
+ button{cursor:pointer}
+ #stats{font-size:13px;line-height:1.7;background:#0e1d28;border:1px solid #16303d;border-radius:4px;padding:8px}
+ .lab{color:#7f97a3}
+ #scrub{width:100%}
+ .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+</style></head><body>
+__NAV__
+<div id="wrap">
+ <div id="map"></div>
+ <div id="side">
+   <div class="row"><span class="lab">Run:</span>
+     <select id="runsel" style="flex:1"></select></div>
+   <div class="lab" id="meta"></div>
+   <img id="cam" alt="drone frame"/>
+   <div class="lab" style="font-size:11px">Camera = real drone photo &middot; map: <span style="color:#00e676">&#9679; GT</span> / <span style="color:#f44336">&#9679; estimate</span> over the dataset's own satellite tiles</div>
+   <div id="stats">load a run…</div>
+   <div class="row">
+     <button id="play">&#9654; Play</button>
+     <span class="lab">Speed</span>
+     <select id="speed"><option value="120">1&times;</option><option value="60">2&times;</option><option value="30">4&times;</option><option value="300">0.4&times;</option></select>
+   </div>
+   <input id="scrub" type="range" min="0" max="0" value="0"/>
+ </div>
+</div>
+<script>
+let P=[],META=null,RUN=null,map=null,L_={},idx=0,timer=null;
+function errColor(e){if(e==null)return '#9e9e9e';if(e<=200)return '#00c853';if(e<=1000)return '#ff9800';return '#f44336';}
+async function init(){
+  let r={runs:[]};
+  try{ r=await (await fetch('/api/datatest/runs')).json(); }catch(e){}
+  const sel=document.getElementById('runsel'); sel.innerHTML='';
+  (r.runs||[]).forEach(function(run){var o=document.createElement('option');o.value=run.run;
+    o.textContent=run.run+' ('+run.n_frames+'f, CEP50='+(run.cep50_m?Math.round(run.cep50_m)+'m':'n/a')+(run.gated?', gated':'')+')';
+    sel.appendChild(o);});
+  sel.onchange=function(){loadRun(sel.value);};
+  if((r.runs||[]).length) loadRun(r.runs[0].run);
+  else document.getElementById('stats').textContent='No DataTest runs found. Generate one: python -m vns.datatest --dataset uav_visloc --seq 03';
+}
+async function loadRun(run){
+  RUN=run; stop();
+  const d=await (await fetch('/api/datatest/replay?run='+encodeURIComponent(run))).json();
+  if(d.error){document.getElementById('stats').textContent=d.error;return;}
+  P=d.points||[]; META=d;
+  document.getElementById('meta').textContent=d.dataset+'/'+d.sequence_id+'  z'+d.zoom+'  '+d.n_tiles+' tiles  '+d.n_frames+' frames'+(d.gated?'  [gated]':'')+(d.lightglue_verify?'  [verify]':'');
+  if(map){map.remove();}
+  map=L.map('map');
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Esri'}).addTo(map);
+  L.tileLayer('/datatest/tiles/'+encodeURIComponent(run)+'/{z}/{x}/{y}.png',{minNativeZoom:d.zoom,maxNativeZoom:d.zoom,maxZoom:19,opacity:0.97}).addTo(map);
+  const b=d.bbox; map.fitBounds([[b[0],b[2]],[b[1],b[3]]]);
+  L.rectangle([[b[0],b[2]],[b[1],b[3]]],{color:'#2196f3',weight:1,fill:false,dashArray:'4'}).addTo(map);
+  L.polyline(P.filter(function(p){return p.gt;}).map(function(p){return p.gt;}),{color:'#00e676',weight:1.5,opacity:0.30}).addTo(map);
+  L_.trail=L.polyline([],{color:'#00e676',weight:3,opacity:0.9}).addTo(map);
+  L_.err=L.polyline([],{color:'#f44336',weight:1.5,opacity:0.7}).addTo(map);
+  L_.gt=L.circleMarker([b[0],b[2]],{radius:7,color:'#fff',fillColor:'#00e676',fillOpacity:1,weight:2}).addTo(map);
+  L_.est=L.circleMarker([b[0],b[2]],{radius:6,color:'#f44336',fillColor:'#f44336',fillOpacity:0.9,weight:1}).addTo(map);
+  const sc=document.getElementById('scrub'); sc.max=Math.max(0,P.length-1); sc.value=0;
+  sc.oninput=function(){seek(parseInt(sc.value));};
+  seek(0);
+}
+function seek(i){
+  if(!P.length)return; idx=Math.max(0,Math.min(P.length-1,i));
+  const p=P[idx];
+  if(p.gt) L_.gt.setLatLng(p.gt);
+  if(p.est){L_.est.setLatLng(p.est);L_.est.setStyle({color:errColor(p.err),fillColor:errColor(p.err)});
+    L_.err.setLatLngs(p.gt?[p.gt,p.est]:[]);}
+  else {L_.err.setLatLngs([]);}
+  L_.trail.setLatLngs(P.slice(0,idx+1).filter(function(q){return q.gt;}).map(function(q){return q.gt;}));
+  document.getElementById('cam').src='/datatest/frame?run='+encodeURIComponent(RUN)+'&i='+idx;
+  document.getElementById('scrub').value=idx;
+  const errs=P.slice(0,idx+1).map(function(q){return q.err;}).filter(function(e){return e!=null;}).sort(function(a,b){return a-b;});
+  const cep=errs.length?errs[Math.floor(errs.length*0.5)]:null;
+  document.getElementById('stats').innerHTML=
+    'frame <b>'+(idx+1)+' / '+P.length+'</b><br>'+
+    '<span class="lab">status</span> '+p.status+'<br>'+
+    '<span class="lab">error</span> <span style="color:'+errColor(p.err)+'">'+(p.err==null?'held':Math.round(p.err)+' m')+'</span><br>'+
+    '<span class="lab">CEP50 so far</span> '+(cep==null?'n/a':Math.round(cep)+' m')+'<br>'+
+    '<span class="lab">GT</span> '+(p.gt?p.gt[0].toFixed(5)+', '+p.gt[1].toFixed(5):'n/a')+'<br>'+
+    '<span class="lab">est</span> '+(p.est?p.est[0].toFixed(5)+', '+p.est[1].toFixed(5):'n/a');
+}
+function step(){if(idx>=P.length-1){stop();return;}seek(idx+1);}
+function play(){if(timer)return;const ms=parseInt(document.getElementById('speed').value);timer=setInterval(step,ms);document.getElementById('play').innerHTML='&#10073;&#10073; Pause';}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById('play').innerHTML='&#9654; Play';}
+document.getElementById('play').onclick=function(){timer?stop():play();};
+document.getElementById('speed').onchange=function(){if(timer){stop();play();}};
+init();
+</script></body></html>""").replace("__NAV__", _nav_bar_html("datatest"))
+
+
 def make_html(db_path: str) -> str:
     by_zoom = get_tile_bounds(db_path)
 
@@ -5321,6 +5524,77 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(html.encode())
+            return
+
+        if parsed.path == "/datatest":
+            html = make_datatest_html()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode())
+            return
+
+        # DataTest reference tiles: /datatest/tiles/{run}/{z}/{x}/{y}.png
+        if parsed.path.startswith("/datatest/tiles/"):
+            parts = parsed.path.split("?")[0].strip("/").split("/")
+            tile_path = None
+            if len(parts) == 6:  # datatest, tiles, run, z, x, y.png
+                try:
+                    z = int(parts[3]); x = int(parts[4]); y = int(parts[5].replace(".png", ""))
+                    tile_path = datatest_tile_path(parts[2], z, x, y)
+                except ValueError:
+                    tile_path = None
+            if tile_path is not None and tile_path.exists():
+                self.send_response(200)
+                self.send_header("Content-Type", _tile_content_type(tile_path))
+                self.send_header("Cache-Control", "max-age=3600")
+                self.end_headers()
+                self.wfile.write(tile_path.read_bytes())
+                return
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        # DataTest drone photo (the "camera" feed): /datatest/frame?run=&i=
+        if parsed.path == "/datatest/frame":
+            params = parse_qs(parsed.query)
+            run = params.get("run", [""])[0]
+            try:
+                i = int(params.get("i", ["-1"])[0])
+            except ValueError:
+                i = -1
+            fp = datatest_frame_path(run, i)
+            if fp is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            try:
+                from io import BytesIO
+                from PIL import Image
+                im = Image.open(fp).convert("RGB")
+                im.thumbnail((720, 720))
+                buf = BytesIO()
+                im.save(buf, "JPEG", quality=80)
+                data = buf.getvalue()
+            except Exception:
+                data = fp.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "max-age=3600")
+            self.send_header("Content-Length", len(data))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if parsed.path == "/api/datatest/runs":
+            self._json_response(datatest_runs_response())
+            return
+
+        if parsed.path == "/api/datatest/replay":
+            params = parse_qs(parsed.query)
+            run = params.get("run", [""])[0]
+            data, code = datatest_replay_response(run)
+            self._json_response(data, code)
             return
 
         # Tile image: /tiles/{z}/{x}/{y}.png

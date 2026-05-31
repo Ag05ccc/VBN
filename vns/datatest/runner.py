@@ -117,6 +117,51 @@ def _inject_trajectory_heading(seq):
     return replace(seq, frames=tuple(out))
 
 
+def _write_replay_json(cfg: DataTestConfig, seq, refdb, per_seq: dict, events: list) -> Path:
+    """Dump a lightweight per-frame replay file the Atlas DataTest tab consumes.
+
+    One entry per frame: GT + estimate positions, error, status, and the on-disk
+    drone photo path (served on demand by Atlas, never inlined). Aligned to the
+    sequence frames by order (events are emitted one-per-pose, including skips).
+    """
+    import json
+
+    pts = []
+    frames = list(seq.frames)
+    for i, ev in enumerate(events):
+        tp = getattr(ev, "true_position", None)
+        ep = getattr(ev, "estimated_position", None)
+        img = str(frames[i].image_path) if i < len(frames) else None
+        pts.append({
+            "i": i,
+            "frame_index": int(getattr(ev, "frame_index", i)),
+            "t_sec": float(getattr(ev, "t_sec", i)),
+            "gt": ([float(tp.lat), float(tp.lon)] if tp is not None else None),
+            "est": ([float(ep.lat), float(ep.lon)] if ep is not None else None),
+            "err": (None if getattr(ev, "error_m", None) is None else float(ev.error_m)),
+            "status": str(getattr(ev, "status", "")),
+            "image": img,
+        })
+    payload = {
+        "dataset": cfg.dataset,
+        "sequence_id": seq.sequence_id,
+        "run": cfg.work_dir.name,
+        "zoom": cfg.zoom,
+        "gated": bool(cfg.use_gate),
+        "lightglue_verify": bool(cfg.lightglue_verify),
+        "bbox": list(refdb.bbox),
+        "n_tiles": refdb.n_tiles,
+        "n_frames": len(frames),
+        "cep50_m": per_seq.get("cep50_m"),
+        "cep90_m": per_seq.get("cep90_m"),
+        "held_rate": per_seq.get("held_rate"),
+        "points": pts,
+    }
+    out = cfg.work_dir / "datatest_replay.json"
+    out.write_text(json.dumps(payload), encoding="utf-8")
+    return out
+
+
 def run_datatest(cfg: DataTestConfig) -> DataTestResult:
     """Run one real-flight DataTest and return a CEP summary."""
     adapter = _build_adapter(cfg.dataset, cfg.dataset_root)
@@ -187,6 +232,7 @@ def run_datatest(cfg: DataTestConfig) -> DataTestResult:
 
     per_seq = suite.metadata.get("per_sequence", {}).get(seq.sequence_id, {})
     events = runner.events_by_sequence.get(seq.sequence_id, [])
+    _write_replay_json(cfg, seq, refdb, per_seq, events)
     return DataTestResult(
         dataset=cfg.dataset,
         sequence_id=seq.sequence_id,
