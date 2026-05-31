@@ -150,6 +150,25 @@ def inspect_payload(dataset: str, sequence_id: str | None = None, max_points: in
     }
 
 
+def config_for(dataset: str, sequence_id: str | None, **overrides: Any):
+    """Build a DataTestConfig from a registry dataset key + part (for Atlas runs).
+
+    Maps the UI's dataset key (e.g. ``uav_visloc_sample``) to the adapter + root,
+    so the browser only ever passes ``dataset`` + ``seq`` + run knobs.
+    """
+    from vns.datatest.config import DataTestConfig
+
+    spec = DATASET_ROOTS.get(dataset)
+    if spec is None:
+        raise ValueError(f"unknown dataset {dataset!r}")
+    return DataTestConfig(
+        dataset=spec["adapter"],
+        dataset_root=spec["root"],
+        sequence_id=sequence_id,
+        **overrides,
+    )
+
+
 def inspect_frame_path(dataset: str, sequence_id: str | None, i: int) -> Path | None:
     """Resolve the i-th raw drone photo of a part (for the camera panel)."""
     seq = _find_sequence(dataset, sequence_id)

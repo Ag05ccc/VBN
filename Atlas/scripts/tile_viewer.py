@@ -3755,6 +3755,64 @@ def datatest_tile_path(run: str, z: int, x: int, y: int) -> Path | None:
     return p if p.exists() else None
 
 
+class DataTestRunSession:
+    """Background runner for an Atlas-triggered DataTest run (currently low_rate
+    matcher via run_datatest). One run at a time; the result lands in the run
+    list and is replayable. Does NOT touch test_flight.py."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self._state: dict = {"status": "idle", "message": "", "run": None}
+        self.thread: threading.Thread | None = None
+
+    def state(self) -> dict:
+        with self.lock:
+            return dict(self._state)
+
+    def _set(self, status: str, message: str, run: str | None = None) -> None:
+        with self.lock:
+            self._state = {"status": status, "message": message, "run": run}
+
+    def start(self, payload: dict) -> tuple[dict, int]:
+        with self.lock:
+            if self._state["status"] == "running":
+                return {"error": "a DataTest run is already in progress"}, 409
+            self._state = {"status": "running", "message": "starting…", "run": None}
+        self.thread = threading.Thread(target=self._run, args=(dict(payload),), daemon=True)
+        self.thread.start()
+        return {"status": "running"}, 200
+
+    def _run(self, payload: dict) -> None:
+        try:
+            from vns.datatest.inspect import config_for
+            from vns.datatest.runner import run_datatest
+
+            mf = payload.get("max_frames")
+            cfg = config_for(
+                payload.get("dataset"),
+                payload.get("seq"),
+                matcher=str(payload.get("matcher", "faiss")),
+                zoom=int(payload.get("zoom", 15)),
+                use_gate=bool(payload.get("use_gate", True)),
+                lightglue_verify=bool(payload.get("lightglue_verify", False)),
+                max_frames=(int(mf) if mf else None),
+            )
+            self._set("running", "building reference DB + matching (can take minutes)…")
+            res = run_datatest(cfg)
+            cep = None if res.cep50_m is None else round(res.cep50_m)
+            self._set(
+                "done",
+                f"done — CEP50={cep} m  ({res.evaluated_frames}/{res.n_frames} frames)",
+                run=cfg.work_dir.name,
+            )
+        except Exception as exc:  # surface any failure to the UI
+            logging.getLogger("atlas.datatest").exception("DataTest run failed")
+            self._set("error", f"{type(exc).__name__}: {exc}")
+
+
+datatest_run_session = DataTestRunSession()
+
+
 def make_datatest_html() -> str:
     """DataTest tab: select a dataset + part and replay it frame-by-frame.
 
@@ -3789,6 +3847,13 @@ __NAV__
    <div class="row" id="inspect-sel">
      <span class="lab">Dataset</span><select id="dssel"></select>
      <span class="lab">Part</span><select id="partsel"></select></div>
+   <div class="row" id="run-panel">
+     <button id="runbtn">&#9654; Run low_rate</button>
+     <select id="r-matcher" style="flex:0"><option value="faiss">faiss</option><option value="lightglue">lightglue</option></select>
+     <label class="lab"><input type="checkbox" id="r-gate" checked> gate</label>
+     <label class="lab"><input type="checkbox" id="r-verify"> verify</label>
+     <input id="r-maxframes" type="number" placeholder="max" title="max frames (blank = all)" style="width:74px;flex:0"></div>
+   <div class="lab" id="run-status" style="min-height:14px"></div>
    <div class="row" id="replay-sel" style="display:none">
      <span class="lab">Run</span><select id="runsel"></select></div>
    <div class="lab" id="meta"></div>
@@ -3905,15 +3970,41 @@ async function fillRuns(){
 function setMode(m){
   MODE=m;
   $('inspect-sel').style.display = m==='inspect'?'flex':'none';
+  $('run-panel').style.display = m==='inspect'?'flex':'none';
+  $('run-status').style.display = m==='inspect'?'block':'none';
   $('replay-sel').style.display = m==='replay'?'flex':'none';
   stop();
   if(m==='inspect'){ if(DS&&PART) loadInspect(); else fillDatasets(); }
   else { fillRuns(); }
 }
+let runPoll=null;
+function pollRun(){
+  fetch('/api/datatest/run/status').then(function(r){return r.json();}).then(function(s){
+    $('run-status').textContent='run: '+s.status+(s.message?' — '+s.message:'');
+    if(s.status==='done'){clearInterval(runPoll);runPoll=null;$('runbtn').disabled=false;
+      $('mode').value='replay';setMode('replay');
+      if(s.run){setTimeout(function(){$('runsel').value=s.run;loadRun(s.run);},400);}}
+    else if(s.status==='error'){clearInterval(runPoll);runPoll=null;$('runbtn').disabled=false;}
+  }).catch(function(){});
+}
+$('runbtn').onclick=function(){
+  if(!DS||!PART){$('run-status').textContent='select a dataset/part first';return;}
+  const body={dataset:DS,seq:PART,matcher:$('r-matcher').value,
+    use_gate:$('r-gate').checked,lightglue_verify:$('r-verify').checked};
+  const mf=$('r-maxframes').value; if(mf) body.max_frames=parseInt(mf);
+  $('runbtn').disabled=true; $('run-status').textContent='starting…';
+  fetch('/api/datatest/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    .then(function(r){return r.json();}).then(function(d){
+      if(d.error){$('run-status').textContent=d.error;$('runbtn').disabled=false;return;}
+      if(runPoll)clearInterval(runPoll); runPoll=setInterval(pollRun,2000); pollRun();});
+};
 $('mode').onchange=function(){setMode($('mode').value);};
 $('play').onclick=function(){timer?stop():play();};
 $('speed').onchange=function(){if(timer){stop();play();}};
 setMode('inspect');
+// Resume status polling if a run is already in progress (e.g. after a reload).
+fetch('/api/datatest/run/status').then(function(r){return r.json();}).then(function(s){
+  if(s.status==='running'){$('runbtn').disabled=true;runPoll=setInterval(pollRun,2000);pollRun();}}).catch(function(){});
 </script></body></html>""").replace("__NAV__", _nav_bar_html("datatest"))
 
 
@@ -5676,6 +5767,10 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
             ))
             return
 
+        if parsed.path == "/api/datatest/run/status":
+            self._json_response(datatest_run_session.state())
+            return
+
         # Raw drone photo of a part (inspect-replay camera): /datatest/rawframe?dataset=&seq=&i=
         if parsed.path == "/datatest/rawframe":
             from vns.datatest.inspect import inspect_frame_path
@@ -5818,6 +5913,12 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+
+        if parsed.path == "/api/datatest/run":
+            payload = self._read_json_body()
+            data, code = datatest_run_session.start(payload)
+            self._json_response(data, code)
+            return
 
         if parsed.path == "/api/test-flight/start":
             payload = self._read_json_body()
