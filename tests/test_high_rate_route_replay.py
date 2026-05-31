@@ -38,15 +38,18 @@ DINOv2, 16 for DINOv3), so we pass the ``gsd_m`` that makes
 
     gsd_m = (footprint_m / grid_size) / patch_px
 
-North-up frames (why heading is NOT passed to the tracker)
-----------------------------------------------------------
-``CameraModel.render`` rotates the crop by ``-heading`` to emit a **north-up**
-BEV (image +row -> South, image +col -> East), so the rendered image axes are
-already world-aligned. The tracker must therefore be driven with ``heading=0``
-(its internal image->NED rotation is identity); passing the compass heading
-would rotate an already-north-up displacement and corrupt it. The earlier
-revision of this test fed ``pose.heading_deg`` to a north-up frame — a
-test-harness bug masked by the (then-present) North-sign inversion.
+Heading convention (drive the tracker with -heading)
+----------------------------------------------------
+``CameraModel.render`` rotates the north-up mosaic crop by ``-heading`` to
+simulate a heading-relative (track-up) camera image, so a world displacement
+appears in the rendered frame ROTATED by ``-heading``. The tracker's image->NED
+rotation must UNDO that with ``-heading`` (it reduces to identity on a due-north
+leg). Passing the compass heading double-rotates it (east read as west); passing
+0 leaves the render rotation uncorrected (east read as south). This matches the
+runtime: ``TestFlightRunner._dead_reckon_high_rate`` feeds
+``_tracker_heading(heading) == -heading``. A pure-EAST guard lives in
+``tests/test_high_rate_runtime_convention.py``; this diagonal route is only a
+loose (>=0.5) signed-correlation check and earlier masked a +heading/0 mix-up.
 
 SIGNED ACCURACY (North-sign fix landed)
 ---------------------------------------
@@ -238,10 +241,11 @@ def test_high_rate_route_replay(build_extractor, backbone):
         if not embed_dim:
             embed_dim = int(grid.shape[-1])
 
-        # Frames are NORTH-UP (CameraModel rotates by -heading), so the tracker
-        # must use heading=0: its image axes already equal world N/E. Passing
-        # the compass heading would double-rotate the displacement.
-        prior = FusedNavigationState(timestamp_s=pose.t_sec, heading_deg=0.0)
+        # render rotates the north-up crop by -heading, so the tracker must undo
+        # it with -heading (NOT the compass heading, which double-rotates; NOT 0,
+        # which leaves the render rotation uncorrected). Matches the runtime's
+        # TestFlightRunner._tracker_heading. Identity on a due-north leg.
+        prior = FusedNavigationState(timestamp_s=pose.t_sec, heading_deg=-pose.heading_deg)
         meas = tracker.update(grid, timestamp_s=pose.t_sec, prior_state=prior)
 
         # Measurement must be finite and non-degenerate.

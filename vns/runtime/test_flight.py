@@ -369,9 +369,12 @@ class TestFlightRunner:
         )
 
         fusion = self._make_fusion(trajectory[0]) if (self.options.use_fusion and trajectory) else None
-        # M2: seed the high-rate tracker from the fused state (heading) once fusion exists.
+        # M2: seed the high-rate tracker once fusion exists. See
+        # _dead_reckon_high_rate for why the tracker is driven with the NEGATED
+        # heading (CameraModel.render rotates the crop by -heading, so the
+        # image->NED rotation must undo it with -heading).
         if self.high_rate is not None and fusion is not None:
-            self.high_rate.reset(fusion.state)
+            self.high_rate.reset(replace(fusion.state, heading_deg=self._tracker_heading(fusion.state.heading_deg)))
         # Scheduler needs fusion to coast between fixes; without it, run every frame.
         scheduler = (
             self._make_scheduler()
@@ -479,10 +482,29 @@ class TestFlightRunner:
         # M2: stash the rendered coast frame so _coast_event can surface it on the
         # Atlas camera panel (which would otherwise go blank while high_rate coasts).
         self._last_coast_frame = frame
-        prior = fusion.state if fusion is not None else None
+        # CameraModel.render rotates the north-up mosaic crop by -heading, so a
+        # world (N/E) displacement appears in the rendered frame rotated by
+        # -heading. The tracker's image->NED rotation must therefore UNDO it with
+        # -heading. Passing the compass heading double-rotates (east read as west);
+        # passing 0 leaves the -heading render rotation uncorrected (east read as
+        # south). -heading reduces to identity for a due-north leg. Verified on
+        # sweep-1 (error stays bounded instead of diverging 4m -> 300m+).
+        prior = (
+            replace(fusion.state, heading_deg=self._tracker_heading(fusion.state.heading_deg))
+            if fusion is not None
+            else None
+        )
         measurement = self.high_rate.update(frame, timestamp_s=float(state.t_sec), prior_state=prior)
         if fusion is not None:
             fusion.predict(measurement)
+
+    @staticmethod
+    def _tracker_heading(heading_deg: float | None) -> float:
+        """Heading to feed the high-rate tracker so its image->NED rotation undoes
+        CameraModel.render's -heading crop rotation. Frames are the north-up world
+        rotated by -heading, so the tracker must rotate displacements by -heading
+        (reduces to 0 for a due-north leg). ``None`` -> 0 (identity)."""
+        return -float(heading_deg) if heading_deg is not None else 0.0
 
     def _render_for_pose(self, state: Any) -> Any:
         """Render one frame for a pose, via the M6 frame source when realism is ON
