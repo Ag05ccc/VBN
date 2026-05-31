@@ -275,6 +275,10 @@ class AtlasTestFlightSession:
                 # frame-to-frame tracker (needs use_fusion + low_rate_every_n>1).
                 "high_rate": bool(payload.get("high_rate", False)),
                 "high_rate_gsd_m": _parse_optional_float(payload.get("high_rate_gsd_m")),
+                # high_rate backend: "patch" (DINOv3 grid) | "lightglue" (SuperPoint+
+                # LightGlue keypoints). match_interval = frames between lightglue matches.
+                "high_rate_backend": str(payload.get("high_rate_backend", "patch")),
+                "high_rate_match_interval": int(payload.get("high_rate_match_interval", 5) or 5),
                 # camera_realism: add sensor noise + motion blur to rendered frames.
                 "camera_realism": bool(payload.get("camera_realism", False)),
                 "route_points": len(route),
@@ -419,6 +423,8 @@ class AtlasTestFlightSession:
             # sensor noise + motion blur to rendered frames.
             high_rate=bool(cfg.get("high_rate", False)),
             high_rate_gsd_m=cfg.get("high_rate_gsd_m"),
+            high_rate_backend=str(cfg.get("high_rate_backend", "patch")),
+            high_rate_match_interval=int(cfg.get("high_rate_match_interval", 5) or 5),
             camera_realism=bool(cfg.get("camera_realism", False)),
             no_gate=bool(cfg.get("no_gate", True)),
             use_gpu=bool(cfg.get("use_gpu", False)),
@@ -3946,6 +3952,8 @@ def make_html(db_path: str) -> str:
       <div class="scaffold-note">high_rate only runs on coast frames — enable Fusion and set 'Low-rate 1/N' &gt; 1 to exercise it.</div>
       <div class="row"><label title="Enable high_rate: use the visual frame-to-frame tracker on coast frames instead of perfect ground-truth dead-reckoning. Needs Use Fusion ON + Low-rate 1/N &gt; 1. Default OFF.">Enable HR</label><input id="flight-high-rate" type="checkbox" title="Enable high_rate (visual frame-to-frame). Use the visual tracker on coast frames instead of perfect ground-truth; needs Use Fusion ON + Low-rate 1/N &gt; 1. Default OFF."></div>
       <div class="row"><label title="Optional ground-sample-distance (metres/pixel) for the high-rate tracker's frame rendering. Blank = use the mosaic GSD.">HR GSD m</label><input id="flight-high-rate-gsd" type="number" placeholder="auto" min="0" step="0.1" title="high_rate_gsd_m: ground-sample-distance in metres/pixel for the high-rate tracker. Blank = use the mosaic GSD."></div>
+      <div class="row"><label title="high_rate_backend: which frame-to-frame tracker to use. 'patch' = DINOv3 patch-grid correlation (coarse, ~1-patch granularity); 'lightglue' = SuperPoint+LightGlue keypoint matching (sub-pixel). Default patch.">HR backend</label><select id="flight-high-rate-backend" title="high_rate_backend: 'patch' (DINOv3 patch grid, coarse) | 'lightglue' (SuperPoint+LightGlue keypoints, sub-pixel). Default patch."><option value="patch" selected>patch (DINOv3)</option><option value="lightglue">lightglue</option></select></div>
+      <div class="row"><label title="high_rate_match_interval (lightglue backend only): match frames this many apart; in-between frames coast on a constant-velocity extrapolation. 1 = match every consecutive pair. Larger = cheaper but coarser. Default 5.">HR match interval</label><input id="flight-high-rate-match-interval" type="number" value="5" min="1" step="1" title="high_rate_match_interval (lightglue only): frames between SuperPoint+LightGlue matches; in-between frames extrapolate. 1 = every pair. Default 5."></div>
     </div>
   </details>
 
@@ -4377,6 +4385,8 @@ function buildFlightPayload() {{
     low_rate_run_on_loss: document.getElementById('flight-low-rate-on-loss').checked,
     // Track-A runtime flags (all default OFF -> a default run is unchanged).
     high_rate: document.getElementById('flight-high-rate').checked,
+    high_rate_backend: document.getElementById('flight-high-rate-backend').value,
+    high_rate_match_interval: Math.max(1, Number(document.getElementById('flight-high-rate-match-interval').value) || 5),
     camera_realism: document.getElementById('flight-camera-realism').checked,
     record: document.getElementById('flight-record').checked,
     include_frames: true,
