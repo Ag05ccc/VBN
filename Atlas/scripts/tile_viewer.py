@@ -3861,9 +3861,11 @@ __NAV__
    <div class="row" id="replay-sel" style="display:none">
      <span class="lab">Run</span><select id="runsel"></select></div>
    <div class="lab" id="meta"></div>
+   <div id="params" class="lab" style="font-size:11px;background:#0e1d28;border:1px solid #16303d;border-radius:4px;padding:6px;white-space:pre-wrap"></div>
    <img id="cam" alt="drone frame"/>
-   <div class="lab" style="font-size:11px">Camera = real drone photo &middot; map: <span style="color:#00e676">&#9679; GT</span><span id="estleg"> / <span style="color:#f44336">&#9679; estimate</span></span></div>
+   <div class="lab" style="font-size:11px">Camera = real drone photo &middot; map: <span style="color:#00e676">&#9679; GT</span><span id="estleg"> / <span style="color:#f44336">&#9679; estimate</span> / <span style="color:#ffd54f">&#9633; candidates</span></span></div>
    <div id="stats">loading…</div>
+   <canvas id="errgraph" width="520" height="58" title="error (m) over frames" style="width:100%;height:58px;background:#0e1d28;border:1px solid #16303d;border-radius:4px"></canvas>
    <div class="row">
      <button id="play">&#9654; Play</button>
      <span class="lab">Speed</span>
@@ -3877,6 +3879,23 @@ let P=[],VIEW={hasEst:false,frameUrl:function(){return '';}},map=null,L_={},idx=
 let MODE='inspect',DS=null,PART=null;
 function errColor(e){if(e==null)return '#9e9e9e';if(e<=200)return '#00c853';if(e<=1000)return '#ff9800';return '#f44336';}
 function $(id){return document.getElementById(id);}
+function drawErrGraph(cursor){
+  const cv=$('errgraph'); if(!cv)return; const ctx=cv.getContext('2d');
+  const W=cv.width,H=cv.height; ctx.clearRect(0,0,W,H);
+  if(!VIEW.hasEst||!P.length){ctx.fillStyle='#7f97a3';ctx.font='11px monospace';ctx.fillText('(no error curve in inspect mode)',8,33);return;}
+  const errs=P.map(function(p){return p.err;});
+  const fin=errs.filter(function(e){return e!=null;});
+  const mx=fin.length?Math.max.apply(null,fin):1; const n=P.length;
+  ctx.strokeStyle='#ff9800'; ctx.lineWidth=1; ctx.beginPath(); let started=false;
+  for(let i=0;i<n;i++){const e=errs[i];const x=n>1?i/(n-1)*(W-2)+1:1;
+    if(e==null){started=false;continue;}
+    const y=H-3-(e/mx)*(H-14);
+    if(!started){ctx.moveTo(x,y);started=true;}else{ctx.lineTo(x,y);}}
+  ctx.stroke();
+  if(cursor!=null){const cx=n>1?cursor/(n-1)*(W-2)+1:1;
+    ctx.strokeStyle='#00e5ff';ctx.beginPath();ctx.moveTo(cx,0);ctx.lineTo(cx,H);ctx.stroke();}
+  ctx.fillStyle='#7f97a3';ctx.font='10px monospace';ctx.fillText('err max '+Math.round(mx)+'m',6,11);
+}
 
 function setupMap(bbox,tilesUrl,zoom){
   if(map){map.remove();}
@@ -3893,6 +3912,7 @@ function setupMap(bbox,tilesUrl,zoom){
   L_.gt=L.circleMarker(rb.getCenter(),{radius:7,color:'#fff',fillColor:'#00e676',fillOpacity:1,weight:2}).addTo(map);
   L_.est=L.circleMarker(rb.getCenter(),{radius:6,color:'#f44336',fillColor:'#f44336',fillOpacity:0.9,weight:1});
   if(VIEW.hasEst) L_.est.addTo(map);
+  L_.cand=L.layerGroup().addTo(map);
   $('estleg').style.display=VIEW.hasEst?'inline':'none';
   const sc=$('scrub'); sc.max=Math.max(0,P.length-1); sc.value=0; sc.oninput=function(){seek(parseInt(sc.value));};
   seek(0);
@@ -3905,6 +3925,9 @@ function seek(i){
     L_.err.setLatLngs(p.gt?[p.gt,p.est]:[]);}
   else {L_.err.setLatLngs([]);}
   L_.trail.setLatLngs(P.slice(0,idx+1).filter(function(q){return q.gt;}).map(function(q){return q.gt;}));
+  if(L_.cand){L_.cand.clearLayers();
+    if(VIEW.hasEst&&p.cand){p.cand.forEach(function(c){L.circleMarker(c,{radius:3,color:'#ffd54f',weight:1,fill:false,opacity:0.6}).addTo(L_.cand);});}}
+  drawErrGraph(idx);
   $('cam').src=VIEW.frameUrl(idx,p);
   $('scrub').value=idx;
   let h='frame <b>'+(idx+1)+' / '+P.length+'</b><br>';
@@ -3933,7 +3956,8 @@ async function loadInspect(){
   if(d.error){$('stats').textContent=d.error;return;}
   P=d.points||[];
   VIEW={hasEst:false,frameUrl:function(i,p){return '/datatest/rawframe?dataset='+encodeURIComponent(DS)+'&seq='+encodeURIComponent(PART)+'&i='+p.i;}};
-  $('meta').textContent=d.dataset+' / '+d.sequence_id+'  '+d.n_frames+' frames'+(d.stride>1?' (every '+d.stride+')':'')+(d.has_map?'  [has map]':'  [no map]');
+  $('meta').textContent=d.dataset+' / '+d.sequence_id+'  '+d.n_frames+' frames'+(d.stride>1?' (every '+d.stride+')':'');
+  $('params').textContent='INSPECT (raw capture, no matching)\n'+d.dataset+' / '+d.sequence_id+'   frames '+d.n_frames+(d.stride>1?'  (every '+d.stride+')':'')+'   '+(d.has_map?'has reference map':'no reference map');
   setupMap(d.bbox,null,null);
 }
 async function loadRun(run){
@@ -3942,7 +3966,12 @@ async function loadRun(run){
   if(d.error){$('stats').textContent=d.error;return;}
   P=d.points||[];
   VIEW={hasEst:true,frameUrl:function(i,p){return '/datatest/frame?run='+encodeURIComponent(run)+'&i='+i;}};
-  $('meta').textContent=d.dataset+'/'+d.sequence_id+'  z'+d.zoom+'  '+d.n_tiles+' tiles  '+d.n_frames+' frames'+(d.gated?'  [gated]':'')+(d.lightglue_verify?'  [verify]':'');
+  $('meta').textContent=d.dataset+'/'+d.sequence_id+'  '+(d.mode||'')+'  '+d.n_frames+' frames';
+  $('params').textContent=
+    'mode: '+(d.mode||'?')+'   matcher: '+(d.matcher||'?')+'   backbone: '+(d.backbone||'?')+'/'+(d.descriptor||'?')+'\n'+
+    'zoom z'+d.zoom+'   tiles '+d.n_tiles+'   gate '+(d.gated?'on':'off')+'   verify '+(d.lightglue_verify?'on':'off')+'   match_gsd '+(d.match_gsd?'on':'off')+'\n'+
+    'alt '+(d.default_alt_m||'?')+'m   fov '+(d.fov_deg||'?')+'°\n'+
+    'CEP50 '+(d.cep50_m?Math.round(d.cep50_m)+'m':'n/a')+'   CEP90 '+(d.cep90_m?Math.round(d.cep90_m)+'m':'n/a')+'   held '+(d.held_rate!=null?Math.round(100*d.held_rate)+'%':'n/a')+'   eval '+(d.evaluated_frames!=null?d.evaluated_frames:'?')+'/'+d.n_frames;
   setupMap(d.bbox,'/datatest/tiles/'+encodeURIComponent(run)+'/{z}/{x}/{y}.png',d.zoom);
 }
 async function fillParts(){

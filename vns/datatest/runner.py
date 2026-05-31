@@ -185,7 +185,7 @@ def run_datatest_pipeline(cfg: DataTestConfig, mode: str = "fusion") -> DataTest
     metrics = flight_metrics(events, elapsed_s=0.0, false_lock_threshold_m=cfg.false_lock_threshold_m)
 
     cfg.result_json.parent.mkdir(parents=True, exist_ok=True)
-    _write_replay_json(cfg, seq, refdb, metrics, events)
+    _write_replay_json(cfg, seq, refdb, metrics, events, mode=mode)
     logger.info("DataTest pipeline mode=%s: CEP50=%s held=%s", mode,
                 metrics.get("cep50_m"), metrics.get("held_rate"))
     return DataTestResult(
@@ -197,12 +197,24 @@ def run_datatest_pipeline(cfg: DataTestConfig, mode: str = "fusion") -> DataTest
     )
 
 
-def _write_replay_json(cfg: DataTestConfig, seq, refdb, per_seq: dict, events: list) -> Path:
+def _candidates(ev) -> list:
+    """Top-K FAISS/retrieval candidate centers [[lat,lon],...] for the debug map."""
+    out = []
+    for c in (getattr(ev, "candidates", None) or [])[:5]:
+        lat = getattr(c, "lat", None)
+        lon = getattr(c, "lon", None)
+        if lat is not None and lon is not None:
+            out.append([float(lat), float(lon)])
+    return out
+
+
+def _write_replay_json(cfg: DataTestConfig, seq, refdb, per_seq: dict, events: list,
+                       mode: str = "low_rate") -> Path:
     """Dump a lightweight per-frame replay file the Atlas DataTest tab consumes.
 
-    One entry per frame: GT + estimate positions, error, status, and the on-disk
-    drone photo path (served on demand by Atlas, never inlined). Aligned to the
-    sequence frames by order (events are emitted one-per-pose, including skips).
+    One entry per frame: GT + estimate positions, error, status, top-K candidate
+    centers (debug map), and the on-disk drone photo path (served on demand by
+    Atlas, never inlined). Aligned to the sequence frames by order.
     """
     import json
 
@@ -220,21 +232,31 @@ def _write_replay_json(cfg: DataTestConfig, seq, refdb, per_seq: dict, events: l
             "est": ([float(ep.lat), float(ep.lon)] if ep is not None else None),
             "err": (None if getattr(ev, "error_m", None) is None else float(ev.error_m)),
             "status": str(getattr(ev, "status", "")),
+            "cand": _candidates(ev),
             "image": img,
         })
     payload = {
         "dataset": cfg.dataset,
         "sequence_id": seq.sequence_id,
         "run": cfg.work_dir.name,
+        "mode": mode,
+        "matcher": cfg.matcher,
+        "backbone": cfg.backbone,
+        "descriptor": cfg.descriptor,
         "zoom": cfg.zoom,
         "gated": bool(cfg.use_gate),
         "lightglue_verify": bool(cfg.lightglue_verify),
+        "match_gsd": bool(cfg.match_gsd),
+        "default_alt_m": cfg.default_alt_m,
+        "fov_deg": cfg.fov_deg,
         "bbox": list(refdb.bbox),
         "n_tiles": refdb.n_tiles,
         "n_frames": len(frames),
         "cep50_m": per_seq.get("cep50_m"),
         "cep90_m": per_seq.get("cep90_m"),
         "held_rate": per_seq.get("held_rate"),
+        "evaluated_frames": per_seq.get("evaluated_frames"),
+        "mean_error_m": per_seq.get("mean_error_m"),
         "points": pts,
     }
     out = cfg.work_dir / "datatest_replay.json"
@@ -312,7 +334,7 @@ def run_datatest(cfg: DataTestConfig) -> DataTestResult:
 
     per_seq = suite.metadata.get("per_sequence", {}).get(seq.sequence_id, {})
     events = runner.events_by_sequence.get(seq.sequence_id, [])
-    _write_replay_json(cfg, seq, refdb, per_seq, events)
+    _write_replay_json(cfg, seq, refdb, per_seq, events, mode="low_rate")
     return DataTestResult(
         dataset=cfg.dataset,
         sequence_id=seq.sequence_id,
