@@ -3067,8 +3067,9 @@ estLegend.onAdd = function() {
   d.style.cssText = 'background:rgba(7,16,20,0.82);color:#e8eef2;padding:6px 9px;' +
     'border-radius:6px;font:12px sans-serif;line-height:1.5;box-shadow:0 1px 4px rgba(0,0,0,0.5);';
   d.innerHTML =
-    '<div><span style="color:#ff9800;">&#9679;</span> HIGH (high_rate)</div>' +
-    '<div><span style="color:#00e5ff;">&#9632;</span> LOW (low_rate)</div>';
+    '<div><span style="color:#f44336;">&#9679;</span> HIGH (high_rate)</div>' +
+    '<div><span style="color:#00c853;">&#9632;</span> LOW (low_rate)</div>' +
+    '<div><span style="color:#ff4da6;">&#9648;</span> final output (footprint)</div>';
   return d;
 };
 estLegend.addTo(map);
@@ -3123,7 +3124,7 @@ function squareIcon(color) {
     iconSize: [18, 18], iconAnchor: [9, 9] });
 }
 // Who produced this estimate? 'high' = high_rate coast prediction; 'low' = low_rate fix.
-var EST_SOURCE_COLORS = { high: '#ff9800', low: '#00e5ff' };
+var EST_SOURCE_COLORS = { high: '#f44336', low: '#00c853' };
 function estimateSource(ev) {
   if (ev.status === 'coast_predicted' || ev.low_rate_ran === false ||
       ev.schedule_reason === 'coast') {
@@ -3249,8 +3250,8 @@ function drawFlightEvent(ev) {
   }
   if (ev.estimated_position) {
     var e = [ev.estimated_position.lat, ev.estimated_position.lon];
-    // Style the estimate marker by SOURCE: HIGH (high_rate coast) = orange
-    // circle; LOW (low_rate fix) = cyan square. Recreate each frame so the
+    // Style the estimate marker by SOURCE: HIGH (high_rate coast) = red
+    // circle; LOW (low_rate fix) = green square. Recreate each frame so the
     // shape can switch with the source.
     var estSrc = estimateSource(ev);
     var estCol = EST_SOURCE_COLORS[estSrc];
@@ -3271,8 +3272,9 @@ function drawFlightEvent(ev) {
     if (errorLine) { map.removeLayer(errorLine); errorLine = null; }
   }
   if (ev.estimated_footprint && ev.estimated_footprint.length) {
-    // Tint the matched footprint to match the estimate source.
-    var efCol = EST_SOURCE_COLORS[estimateSource(ev)];
+    // The estimated footprint is the final/output footprint: ALWAYS pink,
+    // regardless of which module (high_rate/low_rate) produced the frame.
+    var efCol = '#ff4da6';
     var ef = ev.estimated_footprint.map(function(p) { return [p.lat, p.lon]; });
     if (estimatedFootprintLayer) map.removeLayer(estimatedFootprintLayer);
     estimatedFootprintLayer = L.polygon(ef, { color: efCol, weight: 2, fillColor: efCol, fillOpacity: 0.12 })
@@ -4048,8 +4050,9 @@ estLegend.onAdd = function() {{
   d.style.cssText = 'background:rgba(7,16,20,0.82);color:#e8eef2;padding:6px 9px;' +
     'border-radius:6px;font:12px sans-serif;line-height:1.5;box-shadow:0 1px 4px rgba(0,0,0,0.5);';
   d.innerHTML =
-    '<div><span style="color:#ff9800;">&#9679;</span> HIGH (high_rate)</div>' +
-    '<div><span style="color:#00e5ff;">&#9632;</span> LOW (low_rate)</div>';
+    '<div><span style="color:#f44336;">&#9679;</span> HIGH (high_rate)</div>' +
+    '<div><span style="color:#00c853;">&#9632;</span> LOW (low_rate)</div>' +
+    '<div><span style="color:#ff4da6;">&#9648;</span> final output (footprint)</div>';
   return d;
 }};
 estLegend.addTo(map);
@@ -4797,8 +4800,8 @@ function drawFlightEvent(ev) {{
   if (ev.estimated_position) {{
     var estLatLng = [ev.estimated_position.lat, ev.estimated_position.lon];
     // Style the estimate marker by its SOURCE so the operator sees at a glance
-    // who produced it: HIGH (high_rate coast) = orange circle; LOW (low_rate
-    // fix) = cyan square. Recreate each frame so the shape can switch.
+    // who produced it: HIGH (high_rate coast) = red circle; LOW (low_rate
+    // fix) = green square. Recreate each frame so the shape can switch.
     var estSrc = estimateSource(ev);
     var estCol = EST_SOURCE_COLORS[estSrc];
     if (estimatedMarker) map.removeLayer(estimatedMarker);
@@ -4820,9 +4823,9 @@ function drawFlightEvent(ev) {{
   }}
 
   if (ev.estimated_footprint && ev.estimated_footprint.length) {{
-    // Tint the matched footprint to match the estimate source (orange on coast,
-    // cyan on fix) so the footprint also signals who produced it.
-    var efCol = EST_SOURCE_COLORS[estimateSource(ev)];
+    // The estimated footprint is the final/output footprint: ALWAYS pink,
+    // regardless of which module (high_rate/low_rate) produced the frame.
+    var efCol = '#ff4da6';
     var estimatedFootprint = ev.estimated_footprint.map(function(p) {{ return [p.lat, p.lon]; }});
     if (estimatedFootprintLayer) map.removeLayer(estimatedFootprintLayer);
     estimatedFootprintLayer = L.polygon(estimatedFootprint, {{
@@ -4988,7 +4991,7 @@ function squareIcon(color) {{
 
 // Who produced this estimate? 'high' = high_rate coast prediction (no real
 // relocalization this frame); 'low' = low_rate absolute fix (matcher ran).
-var EST_SOURCE_COLORS = {{ high: '#ff9800', low: '#00e5ff' }};
+var EST_SOURCE_COLORS = {{ high: '#f44336', low: '#00c853' }};
 function estimateSource(ev) {{
   if (ev.status === 'coast_predicted' || ev.low_rate_ran === false ||
       ev.schedule_reason === 'coast') {{
