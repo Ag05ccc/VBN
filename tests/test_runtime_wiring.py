@@ -23,6 +23,7 @@ import numpy as np
 import pytest
 
 from vns.benchmark.fixtures import build_golden_tile_dataset
+from vns.runtime.run_config import RunConfig
 from vns.runtime.test_flight import TestFlightOptions, TestFlightRunner
 from vns.tiles.database import TileDatabase
 
@@ -59,7 +60,13 @@ matching:
     return config_path
 
 
-def _base_options(config_path: Path, tmp_path: Path, **overrides) -> TestFlightOptions:
+def _base_options(config_path: Path, tmp_path: Path, **overrides) -> RunConfig:
+    """Build the grouped RunConfig the runner consumes.
+
+    Demonstrates the migrated call-site form: flat overrides are folded into a
+    TestFlightOptions (the thin shim) and grouped via to_run_config(), so the
+    runner receives a RunConfig directly.
+    """
     base = dict(
         config=config_path,
         matcher="template",
@@ -71,7 +78,7 @@ def _base_options(config_path: Path, tmp_path: Path, **overrides) -> TestFlightO
         mosaic_cache_dir=tmp_path,
     )
     base.update(overrides)
-    return TestFlightOptions(**base)
+    return TestFlightOptions(**base).to_run_config()
 
 
 class _FakeGridExtractor:
