@@ -74,9 +74,13 @@ The remaining work is **composition**, not design:
 
 ### Refactor plan (reviewed before the risky part)
 
-Tasks 1–2 below are **done in this branch**. Tasks 3–4 are **planned, not yet
-executed**, because they touch the runtime god-object and must not be merged
-without human review.
+Tasks 1–2 are **done in this branch**. **Task 4 (split `TestFlightOptions`) is now
+DONE** (all 5 steps, suite green per commit). **Task 3 is mostly done:** 3a/3b were
+already done; **3c is partially adopted** — the fusion/high-rate/scheduler seams now
+run through `NavigationPipeline` (green), with only the procedural `match_frame`
+low-rate output reconciliation deferred for human review (it touches the Atlas event
+schema). These touch the runtime god-object, so the deferred 3c piece still warrants
+review before any further change.
 
 1. **[DONE] Docs** — this file, the FAQ, and the corrected
    `LOCALIZATION_ARCHITECTURE.md` "Current State".
@@ -113,20 +117,46 @@ without human review.
      runtime-agnostic (no Atlas/sim coupling) and covered by 6 unit tests with
      fake modules (`tests/test_navigation_pipeline.py`), so it can be adopted
      incrementally. It does **not** yet replace `test_flight.iter_events`.
-   - **Step 3c [PLANNED — needs review] — adopt the pipeline inside
-     `test_flight.iter_events`.** Replace the hand-wired loop body with
-     `pipeline.step(...)` and have `iter_events` adapt `PipelineStepResult` into
-     a `TestFlightEvent`. The risk is the many default-OFF seams (high_rate,
-     scheduler, autopilot, datatest external trajectory/frame source, the
-     procedural `match_frame` path that still produces the per-frame `output`
-     the Atlas event needs) that must stay byte-identical. Each must be migrated
-     one seam at a time with the suite green after each.
-   - **Why 3c is staged:** the 54 DataTest "byte-identical" guarantees and the
-     ~489 suite tests pin the current event schema exactly. Adopting the
-     pipeline requires reconciling the matcher-`output`-driven Atlas event
-     (which the pipeline does not currently carry) with the measurement-driven
-     pipeline result — a non-trivial reconciliation that should be reviewed
-     before starting.
+   - **Step 3c [PARTIAL — DONE & green for the fusion/high-rate/scheduler seams;
+     low-rate output reconciliation DEFERRED].** `iter_events`, when fusion is
+     active, now builds a `NavigationPipeline` and routes the fusion state machine
+     through `pipeline.step_with_measurements`. The full suite is green (512
+     passed, 1 skipped, 1 xfailed), including the freeze byte-identity guard and
+     all DataTest tests.
+     - **Migrated seams (green):**
+       - **fusion predict/correct + gate_k** — every `fusion.predict` /
+         `fusion.correct` now flows through `pipeline.step_with_measurements`,
+         which owns the predict-then-correct order and the innovation gate. The
+         pipeline is the single composition root for the fusion bookkeeping even
+         though the modules are invoked outside it (`step_with_measurements` is the
+         new measurement-driven entry point, with 3 unit tests).
+       - **high_rate** — `_dead_reckon` was split into a measurement *producer*
+         (`_high_rate_measurement` / `_high_rate_measurement_tracked`, preserving
+         the tracker side effects) and pipeline *application*; the predict
+         measurement is handed to the pipeline.
+       - **scheduler** — the `LowRateScheduler` instance is now owned by the
+         pipeline (`_make_pipeline(fusion, scheduler)`) and read back via
+         `self._pipeline.scheduler`.
+     - **DEFERRED (the documented hard blocker): the procedural `match_frame`
+       low-rate path.** The Atlas event needs the full `FrameMatchOutput`
+       (candidates, `matcher_debug`, footprints, frame b64) which a
+       `LowRateRelocalizerProtocol.localize -> LowRateMeasurement` cannot carry, so
+       `iter_events` still calls `match_frame` directly to build the event and only
+       *derives* the `LowRateMeasurement` (with its margin/uncertainty/reacquire
+       gating) from that output to feed the pipeline. Replacing `match_frame` with
+       `pipeline.low_rate.localize` would lose the Atlas overlays; reconciling the
+       two (e.g. by giving the low-rate protocol/measurement a debug-payload
+       channel, or having the Atlas adapter consume a richer pipeline result) is a
+       schema change that should be reviewed before starting.
+     - **NOT pipeline concerns (intentionally not migrated):** the M4-send
+       autopilot egress and the DataTest external trajectory/frame-source seams are
+       input/output adapters, not part of the predict/correct loop, so they stay in
+       the runner.
+   - **Why the rest is staged:** the 54 DataTest "byte-identical" guarantees and
+     the suite freeze oracle pin the current event schema exactly. The default
+     (fusion-OFF) path deliberately never builds a pipeline, which is what keeps
+     the golden oracle byte-identical; the remaining low-rate reconciliation
+     touches the Atlas event schema and is the one piece left for human review.
 
 4. **[DONE] Split `TestFlightOptions`.** Executed in full (5 steps, suite green
    after each commit):
