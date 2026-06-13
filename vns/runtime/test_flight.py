@@ -337,6 +337,9 @@ class TestFlightRunner:
         # when high_rate is OFF (coast renders nothing) so coast camera_frame_b64
         # remains None on the golden-identity path.
         self._last_coast_frame: Any = None
+        # Task 3c: the NavigationPipeline that owns the fusion state machine, built
+        # in iter_events only when fusion is active (None on the default path).
+        self._pipeline: Any = None
 
     @property
     def run_config(self) -> "RunConfig":
@@ -513,6 +516,14 @@ class TestFlightRunner:
         )
 
         fusion = self._make_fusion(trajectory[0]) if (self.run_config.fusion.use_fusion and trajectory) else None
+        # Task 3c: when fusion is active, route the predict/correct bookkeeping
+        # through the NavigationPipeline composition root. The runtime still drives
+        # the absolute fix via the procedural match_frame (so it can build the Atlas
+        # debug payload the LowRateRelocalizerProtocol does not carry) and hands the
+        # pre-computed measurements to pipeline.step_with_measurements. The
+        # fusion-OFF default path never builds a pipeline, so it stays byte-identical
+        # to the frozen golden oracle.
+        self._pipeline = self._make_pipeline(fusion) if fusion is not None else None
         # M2: seed the high-rate tracker once fusion exists. See
         # _dead_reckon_high_rate for why the tracker is driven with the NEGATED
         # heading (CameraModel.render rotates the crop by -heading, so the
@@ -589,36 +600,56 @@ class TestFlightRunner:
         self.autopilot.send(command, fused_state=fusion.state if fusion is not None else None)
 
     def _dead_reckon(self, fusion: Any, state: Any, prev_state: Any) -> None:
-        """High-rate predict between low-rate fixes.
+        """High-rate predict between low-rate fixes (applies the measurement).
 
-        Default (high_rate OFF): a perfect dead-reckon from the true GT positions.
+        Thin wrapper kept for any direct caller: produce this frame's predict
+        measurement and apply it via the pipeline (so fusion bookkeeping always
+        flows through the composition root); fall back to a direct fusion.predict
+        when no pipeline is present.
+        """
+        measurement = self._high_rate_measurement(fusion, state, prev_state)
+        if measurement is None:
+            return
+        pipeline = getattr(self, "_pipeline", None)
+        if pipeline is not None:
+            pipeline.step_with_measurements(
+                timestamp_s=float(state.t_sec), high_rate=measurement, ran_low_rate=False
+            )
+        elif fusion is not None:
+            fusion.predict(measurement)
+
+    def _high_rate_measurement(
+        self, fusion: Any, state: Any, prev_state: Any
+    ) -> Any:
+        """Produce this frame's high-rate predict measurement WITHOUT applying it.
+
+        Default (high_rate OFF): a perfect dead-reckon from the true GT positions
+        (None on the very first frame, which has no previous pose).
         M2 (high_rate ON): render this pose's frame (the coast branch renders
-        nothing otherwise) and feed the frame-to-frame VisualFrameTracker
-        measurement to ``fusion.predict()`` instead of the GT delta.
+        nothing otherwise) and return the frame-to-frame VisualFrameTracker
+        measurement instead of the GT delta. The fusion.predict is applied by the
+        caller via the pipeline.
         """
         if self.high_rate is not None:
-            self._dead_reckon_high_rate(fusion, state)
-            return
+            return self._high_rate_measurement_tracked(fusion, state)
         if prev_state is None:
-            return
+            return None
         from vns.core.geo import EARTH_RADIUS_M
         from vns.localization.fusion.measurements import HighRateMeasurement
 
         dlat = math.radians(float(state.lat) - float(prev_state.lat))
         dlon = math.radians(float(state.lon) - float(prev_state.lon))
-        fusion.predict(
-            HighRateMeasurement(
-                timestamp_s=float(state.t_sec),
-                delta_north_m=dlat * EARTH_RADIUS_M,
-                delta_east_m=dlon * EARTH_RADIUS_M * math.cos(math.radians(float(state.lat))),
-                confidence=1.0,
-                status="accepted",
-            )
+        return HighRateMeasurement(
+            timestamp_s=float(state.t_sec),
+            delta_north_m=dlat * EARTH_RADIUS_M,
+            delta_east_m=dlon * EARTH_RADIUS_M * math.cos(math.radians(float(state.lat))),
+            confidence=1.0,
+            status="accepted",
         )
 
-    def _dead_reckon_high_rate(self, fusion: Any, state: Any) -> None:
+    def _high_rate_measurement_tracked(self, fusion: Any, state: Any) -> Any:
         """M2: render the frame for this pose (reusing the M6 source / camera) and
-        feed the VisualFrameTracker's frame-to-frame measurement to fusion.predict.
+        return the VisualFrameTracker's frame-to-frame measurement (not applied here).
 
         The tracker advances its own frame history on every call, so the first
         coast frame after a fix returns 'initializing' (a held predict) and
@@ -639,9 +670,7 @@ class TestFlightRunner:
             if fusion is not None
             else None
         )
-        measurement = self.high_rate.update(frame, timestamp_s=float(state.t_sec), prior_state=prior)
-        if fusion is not None:
-            fusion.predict(measurement)
+        return self.high_rate.update(frame, timestamp_s=float(state.t_sec), prior_state=prior)
 
     @staticmethod
     def _tracker_heading(heading_deg: float | None) -> float:
@@ -779,6 +808,19 @@ class TestFlightRunner:
             schedule_reason=reason,
         )
 
+    def _make_pipeline(self, fusion: Any) -> Any:
+        """Build the NavigationPipeline that owns the fusion state machine.
+
+        Driven via ``step_with_measurements`` (the runtime computes the
+        measurements itself so it can also produce the Atlas debug payload), so the
+        high-rate/low-rate modules are NOT injected here — the pipeline only needs
+        the fusion estimator and the innovation-gate strictness."""
+        from vns.pipeline.navigation_pipeline import NavigationPipeline
+
+        return NavigationPipeline(
+            fusion=fusion, gate_k=self.run_config.fusion.fusion_gate_k
+        )
+
     def _make_fusion(self, first_state: Any) -> Any:
         """Seed one SimpleFusionEstimator from the first true state (sim convenience)."""
         from vns.localization.fusion.measurements import FusedNavigationState
@@ -811,7 +853,10 @@ class TestFlightRunner:
             LowRateMeasurement,
         )
 
-        self._dead_reckon(fusion, state, prev_state)
+        # High-rate predict measurement for this frame (same side effects as the
+        # coast path: renders + advances the tracker when high_rate is ON). Read
+        # the pre-predict fusion state inside the producer.
+        high_rate_meas = self._high_rate_measurement(fusion, state, prev_state)
 
         # Low-rate: the verified fix (accepted) or a held measurement.
         margin = self._fix_margin(event)
@@ -848,7 +893,21 @@ class TestFlightRunner:
             low_rate = LowRateMeasurement(
                 timestamp_s=float(state.t_sec), status=event.status or "held"
             )
-        fusion.correct(low_rate, gate_k=self.run_config.fusion.fusion_gate_k)
+        # Route predict + correct through the NavigationPipeline composition root
+        # (which owns gate_k). Falls back to direct fusion calls if no pipeline was
+        # built (defensive; iter_events always builds one when fusion is active).
+        pipeline = getattr(self, "_pipeline", None)
+        if pipeline is not None:
+            pipeline.step_with_measurements(
+                timestamp_s=float(state.t_sec),
+                high_rate=high_rate_meas,
+                low_rate=low_rate,
+                ran_low_rate=True,
+            )
+        else:
+            if high_rate_meas is not None:
+                fusion.predict(high_rate_meas)
+            fusion.correct(low_rate, gate_k=self.run_config.fusion.fusion_gate_k)
 
         fused = fusion.state
         if not fused.has_position:
