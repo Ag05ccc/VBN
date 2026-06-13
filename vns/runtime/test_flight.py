@@ -174,6 +174,16 @@ class TestFlightOptions:
     external_frame_source: Any = None
     cfg_override: Any = None
 
+    def to_run_config(self) -> "RunConfig":
+        """Group these flat options into the structured :class:`RunConfig`.
+
+        Inverse of :meth:`RunConfig.from_options`; the round-trip is identity
+        (see ``tests/test_run_config.py``).
+        """
+        from vns.runtime.run_config import RunConfig
+
+        return RunConfig.from_options(self)
+
 
 @dataclass(frozen=True)
 class TestFlightRunResult:
