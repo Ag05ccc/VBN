@@ -74,3 +74,92 @@ Milestones
     - Ardupilot SITL üzerinden uçuş ve uçtan-uça SITL testleri
     - Gerçekci kamera görüntüsü ile tam bir test/benchmark yapmak. Eksiklikleri belirleyip gerekli düzenlemeleri yapmak
     - Gerçekci görüntü ile test sonrası Filtreleme, validation, score vs. gibi sub-modules geliştirme.
+
+
+Ayrı ayrı terminallerden ilerlemeden farkı çok kısaca nedir ?
+Diyelim ki 3 tane iş verdim ve paralel olarak tek terminal üzerinden ilerliyor. Duruma göre feedback vermek veya araya girip kontrol etmek istersem nasıl olacak. Farklı terminalde olsalar teker teker konuşabilirim. Bu durumda nasıl olacak
+Sen bir manager gibi benim için farklı işleri komuta kontrol edip bana raporlayabilir misin ? Kontrol ve karar verme işlemlerini seninle yaparız. Arka plandaki çalışmaları sen yönlendirirsin farklı agent'lari için
+Örnek vermek gerekirse aşağıda milestone olarak belirlediğim işler var. Bunların bazılar parallel olabilecek işler. Bazıları sırasını bekliyor (diğer işlerin tamamlanmasına bağlı)
+Burada biz high_rate modülünü geliştirirken, ikinci agent fusion modülünü geliştirebilir mi ?
+Bir diğer agent da otopilot SITL ortamını projeye nasıl entegre ederiz ona bakabilir.
+Bir başka agent da Gerçekci kamera görüntüsü ile test edebilmek üzerine çalışır.  SITL'deki uçak konum ve attitude değerlerine göre (roll pitch yaw vs.) kamera görüntüsünün simüle edilmesi gerekecek. Görüntü şuan bire bir aynı üzerinde noise vs. eklemek gerekli.
+Bir başka agent da test konusuna odaklanır kamera fps düşerse ne olur, X miktar süre tespit olmaz ise ne olur. vs. vs. gibi edge case üzerine çalışır ve test senaryolarını sağlamlaştırır.
+
+Milestones
+    - Low_rate modüle geliştirme
+    - High_rate modül geliştirme 
+    - Fusion modülü ve test işlemleri
+    - Ardupilot/PX4 entegrasyonu
+    - Ardupilot SITL üzerinden uçuş ve uçtan-uça SITL testleri
+    - Gerçekci kamera görüntüsü ile tam bir test/benchmark yapmak. Eksiklikleri belirleyip gerekli düzenlemeleri yapmak
+    - Gerçekci görüntü ile test sonrası Filtreleme, validation, score vs. gibi sub-modules geliştirme.
+
+Bunlar benim aklıma gelenler burada daha makul bir plan ve iş bölümü yapılabilir. Ben bütün bu işleri tek terminal üzerinden ilerletirsem hep hakkında nasıl geri dönüş vs. vereceğim. Her biri işlemleri yapmadan önce plan yapsın bana sunsun istiyorum tek terminal üzerinden bu nasıl olacak.
+
+
+# ATLAS TEST KONTROL SAYFASI
+Benim atlas üzerinde bir sayfaya ihtiyacım var. Bu sayfa üzerinde run all test gibi bir buton olacak ve ben bastığım zaman uçtan uça bütün sistemi adım adım kontrol edecek. Çalışan modüller ve kabul edilen değerleri göremek istiyorum. Geçmeyen testler hatalı sonuçları görmek istiyorum. Bir test kontrol arayüzü gibi.
+
+DataTest sekmesindeki amaç açık kaynaklı bu veri üzerinden sanki gerçek bir uçuş yapıyor gibi simülasyon testi yapabilmek
+Burada "map" sayfasındaki gibi bütün debug araçlarını görmek istiyorum. Hatta map sayfasını birebir kopyalarak sadece bazı modifikasyonlar yapabiliriz.
+Aşağıdaki isteklerim yazıyor. Bunları gözden geçir eksiklikleri belirleyelim planlayalım 
+1- Veri setini seçebiliyor olmam lazım
+2- Veri seti içinde farklı part part kısımlar varsa onları da seçebiliyor olmam lazım
+3- Veri setini sadece incelemek için oynat geri al vs. yapabilmem lazım
+4- Veri setinden gelen kamera görüntüsünü VBN core modüllerine besleyebilmem lazım
+	4-1- Her bir modülü tek tek bu veri setleri ile test edebilmem lazım
+		-4-1-1 High_Rate modüle kamera görüntüsünü ve attitude bilgisini besle ve test et / test uçuşu yap ve Atlas üzerinden görüntüle
+		-4-1-2 Low_Rate modüle kamera görüntüsünü ve attitude bilgisini besle ve test et / test uçuşu yap ve Atlas üzerinden görüntüle
+		-4-1-3 Fusion ile birlikte bu iki modülü aynı anda end2end test edebilmem lazım
+5- Map sayfasındaki parametre, test metricleri, grafikler, matching görüntüleri, camera frame'i gibi debug tooları bu sayfada da olmalı. DataTest için haricen debug için gerekli/faydalı olacak ilave bilgi ve pencereler eklenebilir
+
+map sayfasında zaten kurulu bir yapı var ve istediğimiz işi yapıyor. Bu DataTest kısmında SADECE INPUT VERISI OLARAK BU VERI SETI UZERINDEN GELEN KAMERA VE GERÇEK KONUM BILGILERINI KULLANACAK. tabi birde veri setinin rotasında uçarak testlerimizi yapacağız.
+
+Biz VBN yapısını en başından modüler kurduk. Bugün yeni bir veri seti üzerinden test yapmak istiyorum fakat mevcut hiçbirşeyi kullanamıyorum.
+Sıfırdan yeni bir DataTest adında sayfa yapıyorum. Neden mevcut map sayfasında doğrudan veri kaynağını seçip çalışamıyorum.
+Sadece yeni veri tipi ve formatı için bir adaptor / dataloader vs. yazmam gerekli olması lazımdı.
+Neden bu şekilde yapamadık?
+
+
+UAV-VisLoc veri seti içerisindeki alanlar için DINOv3 ile embedings vs. çıkarmamız gerekmiyor mu ? 
+Şuan DataTest kısmında Low-rate testi yaparken kamera görüntüsü ile bizim indirdiğimiz(galiba indirmedik) harita tile arasında bir eşleştirme yapmayı deniyoruz değil mi ?
+Önce en yakın tile buluyoruz. Sonrasında ise LightglueValidation ile finalize konum tahmini yapıyoruz değil mi ?
+Ayrıca DataTest sayfasındaki Live Metrics, FAISS Retrieval, LightGlue Matches, Camera Frame pencereleri sabit, hareket ettirilemiyor.
+Bu pencereleri "map" sayfasındaki gibi aç/kapa ve taşı yapabilmemiz lazım.
+
+
+Bu dataset içerisinde iki adet farklı kaynaktan gelen görüntü mü var ? Biri harita görüntüsü biri kamera görüntü şeklinde? Yoksa aynı görüntüyü hem kamera hemde harita için mi kullanıyoruz. Buradaki amaç gerçke senaryoyu test etmek. Gerçek senaryoda benim elimde açık kaynaklardan bulduğum harita verisi var.Atlas ile indirmiş olduğum harita tiles. Bunun ile birlikte kameradan gelen kamera frame görüntüsü var. Bu iki görüntüyü kullanarak bir konumlama hesaplamak istiyoruz. DataTest kısmındaki test/benchmark bu şekilde olmalı. Veri seti içerisinde eğer iki adet kaynaktan gelen iki frame varsa o zaman tamam. Ama aynı görüntüyü hem kamera hem harita yapmayacağız. UAV-Visloc kamera frame gibi davranacak ve gerçek uçak kamerasından gelen görüntü gibi sisteme dahil olacak. Karşılaştırma yaparken Atlas ile indirdiğimiz(galiba bu alanlar için indirmedik ) harita verisi ile kıyaslanacak. Buradan şunu test edeceğiz, elimizde çok detaylı olmayan ve güncel olmayan bir açık kaynak haritasını kullanarak konumlandırma yapabiliyor muyuz . 
+Ayrıca ben hala real-time göremiyorum akışı.Adım adım gidelim. Önce kamera görüntüsünü Camera Frame penceresinde oynat. Kamera frame olarak o an sisteme giren görüntüyü görebileyim.
+
+High Rate bozuk çalışıyor. 
+1- Kamera çok hızlı hareket ediyor. Map sayfasındki gibi hızı ve FPS ayarlayamıyorum. Default kaç şuan onu da göremiyorum. Neden hızlı tam sebebini bilmiyorum.
+2- Tahmin başlangıç noktasında kalıyor. Tahminim kamera frame'i zıplayarak HIZLI ilerlediği için match en baştan kopuyor ve konum sabit kalıyor.
+3- High_rate LightGlue için parametreleri kontrol edemiyorum. 
+4- map sayfasındaki VBN Test Flight kısmını neden kullanmıyoruz ?
+
+
+Low-Rate için kullanılan parametreleri buraya eklememiz gerekmez mi ? VBN Test Flight Panelinde bulunan search, max search, top-k, LightGlueViz, LightGlueVerify parametrelerinin hiç birisi DataTest sayfasındaki low-rate panelinde yok. Eklenmesi gerekiyorsa ekleyelim
+Fusion için bir panel ekle ve low-rate 1/N parametresi gibi gerekli parametreleri ekle. Run on loss vs. 
+Eğer gereksiz ve yanlış bulduğun isteklerim varsa bana sor yapmadan önce ve sebebini basitce açıkla
+
+
+
+12:27:50 AM run: running - high_rate: building reference + running (can take minutes)…
+12:28:08 AM run: running - live frame 3/768 status=coast_predicted
+12:28:09 AM run: running - live frame 6/768 status=coast_predicted
+12:28:09 AM run: running - live frame 18/768 status=coast_predicted
+12:28:10 AM run control: resume
+12:28:10 AM run: running - resumed
+12:28:10 AM run: running - live frame 29/768 status=coast_predicted
+12:28:10 AM run: running - live frame 35/768 status=coast_predicted
+12:28:11 AM run: running - live frame 40/768 status=coast_predicted
+12:28:11 AM run: running - live frame 50/768 status=coast_predicted
+12:28:12 AM run: running - live frame 61/768 status=coast_predicted
+12:28:12 AM run: running - live frame 66/768 
+
+
+SORULACAK - Belki
+bu yeni datasetini de kendi haritası üzerinden test etsek yani haritadan kamera frame türetip test etsek acaba düzgün çalışır mı 
+Sorun veri içeriği mi yoksa yapısal / implementasyon hataları mı anlamış oluruz 
+
+*Datasetin kendi verdiği orthophoto kullanma. Atlas ile kendin o alanı z15 yada uygun zoom seviyesinde indir onu kullan. 
