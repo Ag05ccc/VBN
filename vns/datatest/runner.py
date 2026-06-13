@@ -273,7 +273,10 @@ def run_datatest_pipeline(
         include_match_debug=cfg.include_match_debug,
         **_mode_flags(mode, cfg),
     )
-    runner = TestFlightRunner(opts)
+    # Hand the runner the grouped RunConfig. TestFlightOptions stays the ergonomic
+    # flat builder here (the per-mode _mode_flags dict spans several groups); the
+    # grouping happens in one place via to_run_config().
+    runner = TestFlightRunner(opts.to_run_config())
     if cfg.query_preprocess and getattr(runner.matcher_bundle, "mode", None) == "faiss":
         from vns.datatest.query_preprocess import QueryImagePreprocessor, QueryPreprocessOptions
 
