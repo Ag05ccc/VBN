@@ -9,7 +9,10 @@ import math
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
+
+if TYPE_CHECKING:
+    from vns.runtime.run_config import RunConfig
 
 import numpy as np
 
@@ -237,6 +240,12 @@ class TestFlightRunner:
 
     def __init__(self, options: TestFlightOptions) -> None:
         self.options = options
+        # Grouped, per-module view of the flat options. TestFlightOptions stays the
+        # public input (no caller changes yet); the class body reads the grouped
+        # config below. Cached here, but the `run_config` property re-derives from
+        # `self.options` for tests that build a runner via object.__new__ and set
+        # `.options` directly (bypassing __init__).
+        self._run_config = options.to_run_config()
         if options.cfg_override is not None:
             # DataTest path: consume a pre-built reference-DB config dict directly.
             self.config_path = "datatest"
@@ -262,7 +271,7 @@ class TestFlightRunner:
         # DataTest replays an external GT trajectory, so the synthetic route
         # bundle is unused there (skip building it).
         self.sim_bundle = (
-            None if self.options.external_trajectory else self._build_simulation_bundle()
+            None if self.run_config.datatest.external_trajectory else self._build_simulation_bundle()
         )
         self.matcher_bundle = build_matcher_bundle(
             self.cfg,
@@ -297,6 +306,16 @@ class TestFlightRunner:
         # remains None on the golden-identity path.
         self._last_coast_frame: Any = None
 
+    @property
+    def run_config(self) -> "RunConfig":
+        """Grouped view of the options. Returns the cached config built in
+        ``__init__``; falls back to deriving from ``self.options`` for tests that
+        construct a runner via ``object.__new__`` and assign ``.options`` directly."""
+        cached = getattr(self, "_run_config", None)
+        if cached is not None:
+            return cached
+        return self.options.to_run_config()
+
     def _build_frame_source(self) -> Any:
         """M6: a MapSynthFrameSource over the SAME mosaic+camera. With realism OFF
         its synthesis is None, so get_frame() is byte-identical to camera.render();
@@ -304,7 +323,7 @@ class TestFlightRunner:
         from vns.simulation.frame_source import MapSynthFrameSource
 
         synthesis = None
-        if self.options.camera_realism:
+        if self.run_config.high_rate.camera_realism:
             synthesis = self._build_synthesis_factory()
         return MapSynthFrameSource(self.mosaic, self.camera, synthesis=synthesis)
 
@@ -332,9 +351,9 @@ class TestFlightRunner:
         return factory
 
     def _high_rate_gsd_m(self) -> float:
-        if self.options.high_rate_gsd_m:
-            return float(self.options.high_rate_gsd_m)
-        fs = self.options.external_frame_source
+        if self.run_config.high_rate.high_rate_gsd_m:
+            return float(self.run_config.high_rate.high_rate_gsd_m)
+        fs = self.run_config.datatest.external_frame_source
         paths = getattr(fs, "paths", None)
         if paths:
             try:
@@ -342,10 +361,10 @@ class TestFlightRunner:
 
                 with Image.open(paths[0]) as img:
                     width_px = max(1, int(img.size[0]))
-                alt_m = float(self.options.alt_ft) * 0.3048
-                if self.options.external_trajectory:
-                    alt_m = float(getattr(self.options.external_trajectory[0], "alt_m", alt_m))
-                return 2.0 * alt_m * math.tan(math.radians(float(self.options.fov_deg)) / 2.0) / width_px
+                alt_m = float(self.run_config.sim.alt_ft) * 0.3048
+                if self.run_config.datatest.external_trajectory:
+                    alt_m = float(getattr(self.run_config.datatest.external_trajectory[0], "alt_m", alt_m))
+                return 2.0 * alt_m * math.tan(math.radians(float(self.run_config.sim.fov_deg)) / 2.0) / width_px
             except Exception as exc:  # pragma: no cover - fallback is intentionally conservative.
                 logger.warning("Could not derive high-rate GSD from external frame: %s", exc)
         return float(self.mosaic.gsd_m)
@@ -354,12 +373,12 @@ class TestFlightRunner:
         """M4-send: build (but do NOT connect) the AutopilotAdapter. send() while
         disconnected is a safe no-op, so a per-frame inject hook is cheap even with
         no live link. Only built when autopilot_inject is ON."""
-        if not self.options.autopilot_inject:
+        if not self.run_config.atlas.autopilot_inject:
             return None
         from vns.communication.autopilot_adapter import AutopilotAdapter, ConnectionConfig
 
         return AutopilotAdapter(
-            ConnectionConfig(device=self.options.autopilot_device, raise_if_disconnected=False)
+            ConnectionConfig(device=self.run_config.atlas.autopilot_device, raise_if_disconnected=False)
         )
 
     def _build_high_rate(self) -> Any:
@@ -374,11 +393,11 @@ class TestFlightRunner:
           otherwise builds them lazily on first use.
 
         Only built when high_rate is ON; default backend keeps prior behavior."""
-        if not self.options.high_rate:
+        if not self.run_config.high_rate.high_rate:
             return None
         gsd_m = self._high_rate_gsd_m()
 
-        if self.options.high_rate_backend == "lightglue":
+        if self.run_config.high_rate.high_rate_backend == "lightglue":
             return self._build_high_rate_lightglue(gsd_m)
         return self._build_high_rate_patch(gsd_m)
 
@@ -391,11 +410,11 @@ class TestFlightRunner:
         superpoint = getattr(matcher, "superpoint", None)
         lightglue = getattr(matcher, "lightglue", None)
         return LightGlueFrameTracker(
-            match_interval=int(self.options.high_rate_match_interval),
+            match_interval=int(self.run_config.high_rate.high_rate_match_interval),
             gsd_m=gsd_m,
             superpoint=superpoint,
             lightglue=lightglue,
-            device="cuda" if self.options.use_gpu else "cpu",
+            device="cuda" if self.run_config.sim.use_gpu else "cpu",
         )
 
     def _build_high_rate_patch(self, gsd_m: float) -> Any:
@@ -428,12 +447,12 @@ class TestFlightRunner:
 
     def iter_events(self) -> Iterable[TestFlightEvent]:
         """Yield one runtime event per simulated camera frame."""
-        if self.options.external_trajectory:
+        if self.run_config.datatest.external_trajectory:
             # DataTest: replay the dataset's GT track (NavigationState list).
-            trajectory = list(self.options.external_trajectory)
+            trajectory = list(self.run_config.datatest.external_trajectory)
             ms_lat = trajectory[0].lat if trajectory else 0.0
             ms_lon = trajectory[0].lon if trajectory else 0.0
-            fs = self.options.external_frame_source
+            fs = self.run_config.datatest.external_frame_source
             if fs is not None and hasattr(fs, "reset"):
                 fs.reset()  # cursor-based real-frame source -> start at frame 0
         else:
@@ -450,18 +469,18 @@ class TestFlightRunner:
             last_good_t_sec=trajectory[0].t_sec if trajectory else 0.0,
         )
         frame_options = FrameMatchOptions(
-            fov_deg=self.options.fov_deg,
-            search_radius_m=self.options.search_radius_m,
-            max_search_radius_m=self.options.max_search_radius_m,
+            fov_deg=self.run_config.sim.fov_deg,
+            search_radius_m=self.run_config.low_rate.search_radius_m,
+            max_search_radius_m=self.run_config.low_rate.max_search_radius_m,
             max_speed_ms=80.0,
-            tile_aligned=self.options.tile_aligned,
-            show_lightglue_viz=self.options.show_lightglue_window,
-            show_lightglue_viz_every_n=self.options.lightglue_window_every_n,
-            show_lightglue_viz_wait_ms=self.options.lightglue_window_wait_ms,
+            tile_aligned=self.run_config.sim.tile_aligned,
+            show_lightglue_viz=self.run_config.atlas.show_lightglue_window,
+            show_lightglue_viz_every_n=self.run_config.atlas.lightglue_window_every_n,
+            show_lightglue_viz_wait_ms=self.run_config.atlas.lightglue_window_wait_ms,
             top_k=self._top_k(),
         )
 
-        fusion = self._make_fusion(trajectory[0]) if (self.options.use_fusion and trajectory) else None
+        fusion = self._make_fusion(trajectory[0]) if (self.run_config.fusion.use_fusion and trajectory) else None
         # M2: seed the high-rate tracker once fusion exists. See
         # _dead_reckon_high_rate for why the tracker is driven with the NEGATED
         # heading (CameraModel.render rotates the crop by -heading, so the
@@ -471,7 +490,7 @@ class TestFlightRunner:
         # Scheduler needs fusion to coast between fixes; without it, run every frame.
         scheduler = (
             self._make_scheduler()
-            if (fusion is not None and self.options.low_rate_every_n > 1)
+            if (fusion is not None and self.run_config.scheduler.low_rate_every_n > 1)
             else None
         )
         last_status: str | None = None
@@ -604,9 +623,9 @@ class TestFlightRunner:
         """Frame source for the low-rate match_frame call: the DataTest real-frame
         source when set, else the M6 realism source only when camera_realism is ON
         (else None -> the frozen camera.render path, byte-identical to the golden)."""
-        if self.options.external_frame_source is not None:
-            return self.options.external_frame_source
-        return self.frame_source if self.options.camera_realism else None
+        if self.run_config.datatest.external_frame_source is not None:
+            return self.run_config.datatest.external_frame_source
+        return self.frame_source if self.run_config.high_rate.camera_realism else None
 
     @staticmethod
     def _fix_margin(event: TestFlightEvent) -> float | None:
@@ -635,10 +654,10 @@ class TestFlightRunner:
         """Render one frame for a pose, via the M6 frame source when realism is ON
         (so coast frames get the same realism as low-rate frames) or the plain
         camera render otherwise."""
-        if self.options.external_frame_source is not None:
+        if self.run_config.datatest.external_frame_source is not None:
             # DataTest: serve the real captured frame for this coast pose.
-            return self.options.external_frame_source.get_frame(self._as_nav_state(state))
-        if self.options.camera_realism and self.frame_source is not None:
+            return self.run_config.datatest.external_frame_source.get_frame(self._as_nav_state(state))
+        if self.run_config.high_rate.camera_realism and self.frame_source is not None:
             from vns.communication.messages import NavigationState
 
             return self.frame_source.get_frame(NavigationState.from_sim_state(state))
@@ -657,9 +676,9 @@ class TestFlightRunner:
 
         return LowRateScheduler(
             LowRateScheduleOptions(
-                every_n_frames=self.options.low_rate_every_n,
-                uncertainty_trigger_m=self.options.low_rate_uncertainty_m,
-                run_on_loss=self.options.low_rate_run_on_loss,
+                every_n_frames=self.run_config.scheduler.low_rate_every_n,
+                uncertainty_trigger_m=self.run_config.scheduler.low_rate_uncertainty_m,
+                run_on_loss=self.run_config.scheduler.low_rate_run_on_loss,
                 run_at_start=True,
             )
         )
@@ -677,8 +696,8 @@ class TestFlightRunner:
         # (_last_coast_frame stays None) -> camera_frame_b64 stays None (golden).
         frame_b64 = None
         frame_format = None
-        if self.options.include_frames and self._last_coast_frame is not None:
-            frame_format = self.options.frame_format
+        if self.run_config.atlas.include_frames and self._last_coast_frame is not None:
+            frame_format = self.run_config.atlas.frame_format
             frame_b64 = encode_frame_b64(self._last_coast_frame, image_format=frame_format)
         # Consume the stash so a stale coast frame can never leak forward.
         self._last_coast_frame = None
@@ -694,7 +713,7 @@ class TestFlightRunner:
                 lat=float(fused.lat),
                 lon=float(fused.lon),
                 alt_m=float(state.alt_m),
-                fov_deg=self.options.fov_deg,
+                fov_deg=self.run_config.sim.fov_deg,
                 heading_deg=float(state.heading_deg),
             )
         return TestFlightEvent(
@@ -714,7 +733,7 @@ class TestFlightRunner:
                 lat=float(state.lat),
                 lon=float(state.lon),
                 alt_m=float(state.alt_m),
-                fov_deg=self.options.fov_deg,
+                fov_deg=self.run_config.sim.fov_deg,
                 heading_deg=float(state.heading_deg),
             ),
             estimated_footprint=est_footprint,
@@ -734,7 +753,7 @@ class TestFlightRunner:
         from vns.localization.fusion.simple_fusion import SimpleFusionEstimator
 
         return SimpleFusionEstimator(
-            reacquire_after=self.options.fix_reacquire_after,
+            reacquire_after=self.run_config.fusion.fix_reacquire_after,
             initial_state=FusedNavigationState(
                 timestamp_s=float(first_state.t_sec),
                 lat=float(first_state.lat),
@@ -766,9 +785,9 @@ class TestFlightRunner:
         margin = self._fix_margin(event)
         if (
             event.estimated_position is not None
-            and self.options.fix_min_margin is not None
+            and self.run_config.fusion.fix_min_margin is not None
             and margin is not None
-            and margin < self.options.fix_min_margin
+            and margin < self.run_config.fusion.fix_min_margin
         ):
             # Margin gate: the top-2 retrieval candidates are too close -- an
             # ambiguous fix is worse than coasting (F2: 34-45% false-locks).
@@ -779,7 +798,7 @@ class TestFlightRunner:
             uncertainty = (
                 event.uncertainty_m
                 if event.uncertainty_m
-                else self.options.fix_uncertainty_m
+                else self.run_config.fusion.fix_uncertainty_m
             )
             candidate = AbsolutePositionCandidate(
                 lat=float(event.estimated_position.lat),
@@ -797,7 +816,7 @@ class TestFlightRunner:
             low_rate = LowRateMeasurement(
                 timestamp_s=float(state.t_sec), status=event.status or "held"
             )
-        fusion.correct(low_rate, gate_k=self.options.fusion_gate_k)
+        fusion.correct(low_rate, gate_k=self.run_config.fusion.fusion_gate_k)
 
         fused = fusion.state
         if not fused.has_position:
@@ -841,7 +860,7 @@ class TestFlightRunner:
         bounds = self._mosaic_bounds()
         region_tag = str(aoi.get("name", "runtime"))
         bounds_tag = _bounds_tag(bounds)
-        cache_path = self.options.mosaic_cache_dir / f"runtime_mosaic_{region_tag}_z{zoom}_{bounds_tag}.npy"
+        cache_path = self.run_config.sim.mosaic_cache_dir / f"runtime_mosaic_{region_tag}_z{zoom}_{bounds_tag}.npy"
 
         if cache_path.exists():
             data = np.load(str(cache_path), allow_pickle=True).item()
@@ -867,14 +886,14 @@ class TestFlightRunner:
         return mosaic
 
     def _build_simulation_bundle(self) -> SimulationBundle:
-        if self.options.route_waypoints is None:
-            if self.options.route_until_complete:
+        if self.run_config.sim.route_waypoints is None:
+            if self.run_config.sim.route_until_complete:
                 waypoints = build_waypoints(
                     self.cfg["area_of_interest"],
                     RouteOptions(
-                        route=self.options.route,
-                        legs=self.options.legs,
-                        margin=self.options.route_margin,
+                        route=self.run_config.sim.route,
+                        legs=self.run_config.sim.legs,
+                        margin=self.run_config.sim.route_margin,
                     ),
                 )
                 route_len = route_length_m(waypoints)
@@ -890,14 +909,14 @@ class TestFlightRunner:
             return build_simulation_bundle(
                 self.cfg["area_of_interest"],
                 RouteOptions(
-                    route=self.options.route,
-                    legs=self.options.legs,
-                    margin=self.options.route_margin,
+                    route=self.run_config.sim.route,
+                    legs=self.run_config.sim.legs,
+                    margin=self.run_config.sim.route_margin,
                 ),
                 self.sim_options,
             )
 
-        waypoints = list(self.options.route_waypoints)
+        waypoints = list(self.run_config.sim.route_waypoints)
         if len(waypoints) < 2:
             raise ValueError("route_waypoints must contain at least two points")
 
@@ -912,21 +931,21 @@ class TestFlightRunner:
         )
 
     def _route_duration_s(self, route_len_m: float) -> float:
-        if not self.options.route_until_complete:
+        if not self.run_config.sim.route_until_complete:
             return self.sim_options.duration_s
-        route_time_s = route_len_m / self.sim_options.cruise_ms * self.options.duration_margin
+        route_time_s = route_len_m / self.sim_options.cruise_ms * self.run_config.sim.duration_margin
         return max(1.0, route_time_s + 5.0)
 
     def _top_k(self) -> int:
-        if self.options.top_k is not None:
-            return max(1, int(self.options.top_k))
+        if self.run_config.low_rate.top_k is not None:
+            return max(1, int(self.run_config.low_rate.top_k))
         return max(1, int(self.cfg.get("matching", {}).get("top_k", 5)))
 
     def _mosaic_bounds(self) -> tuple[float, float, float, float]:
-        if self.options.route_waypoints:
-            lats = [point[0] for point in self.options.route_waypoints]
-            lons = [point[1] for point in self.options.route_waypoints]
-            margin = self.options.route_bounds_margin_deg
+        if self.run_config.sim.route_waypoints:
+            lats = [point[0] for point in self.run_config.sim.route_waypoints]
+            lons = [point[1] for point in self.run_config.sim.route_waypoints]
+            margin = self.run_config.sim.route_bounds_margin_deg
             return (
                 min(lats) - margin,
                 max(lats) + margin,
@@ -938,21 +957,21 @@ class TestFlightRunner:
         return (aoi["lat_min"], aoi["lat_max"], aoi["lon_min"], aoi["lon_max"])
 
     def _build_gate(self) -> Any | None:
-        if self.options.no_gate or self.matcher_bundle.mode in {"template", "lightglue"}:
+        if self.run_config.fusion.no_gate or self.matcher_bundle.mode in {"template", "lightglue"}:
             return None
 
         from vns.matching.spatial_gate import SpatialGate
 
         gate = SpatialGate(
-            max_speed_ms=self.options.gate_max_speed_ms,
-            margin=self.options.gate_margin,
-            min_gate_radius_m=self.options.gate_min_radius_m,
-            conf_threshold=self.options.conf_threshold,
-            conf_ratio=self.options.gate_conf_ratio,
-            select=self.options.gate_select,
+            max_speed_ms=self.run_config.fusion.gate_max_speed_ms,
+            margin=self.run_config.fusion.gate_margin,
+            min_gate_radius_m=self.run_config.fusion.gate_min_radius_m,
+            conf_threshold=self.run_config.low_rate.conf_threshold,
+            conf_ratio=self.run_config.fusion.gate_conf_ratio,
+            select=self.run_config.fusion.gate_select,
         )
-        if self.options.external_trajectory:
-            first = self.options.external_trajectory[0]
+        if self.run_config.datatest.external_trajectory:
+            first = self.run_config.datatest.external_trajectory[0]
             gate.init(float(first.lat), float(first.lon), t_sec=float(getattr(first, "t_sec", 0.0)))
         else:
             gate.init(self.sim_bundle.waypoints[0][0], self.sim_bundle.waypoints[0][1], t_sec=0.0)
@@ -978,17 +997,17 @@ class TestFlightRunner:
                 lat=float(output.best["lat_center"]),
                 lon=float(output.best["lon_center"]),
                 alt_m=float(state.alt_m),
-                fov_deg=self.options.fov_deg,
+                fov_deg=self.run_config.sim.fov_deg,
                 heading_deg=float(state.heading_deg),
             )
         frame_b64 = None
         frame_format = None
-        if self.options.include_frames and output.frame is not None:
-            frame_format = self.options.frame_format
+        if self.run_config.atlas.include_frames and output.frame is not None:
+            frame_format = self.run_config.atlas.frame_format
             frame_b64 = encode_frame_b64(output.frame, image_format=frame_format)
 
         matcher_debug = None
-        if self.options.include_match_debug:
+        if self.run_config.atlas.include_match_debug:
             match = output.best or (output.matches[0] if output.matches else None)
             matcher_debug = _matcher_debug(match)
             if matcher_debug is None and output.debug is not None:
@@ -1005,11 +1024,11 @@ class TestFlightRunner:
                     self.mosaic.image,
                     match.get("mosaic_crop_origin"),
                     match.get("mosaic_crop_size"),
-                    image_format=self.options.frame_format,
+                    image_format=self.run_config.atlas.frame_format,
                 )
                 if crop_b64 is not None:
                     matcher_debug["mosaic_crop_b64"] = crop_b64
-                    matcher_debug["mosaic_crop_format"] = self.options.frame_format
+                    matcher_debug["mosaic_crop_format"] = self.run_config.atlas.frame_format
                 crop_bounds = _mosaic_crop_bounds(
                     self.mosaic,
                     match.get("mosaic_crop_origin"),
@@ -1021,11 +1040,11 @@ class TestFlightRunner:
                     output.frame,
                     self.mosaic.image,
                     match,
-                    image_format=self.options.frame_format,
+                    image_format=self.run_config.atlas.frame_format,
                 )
                 if match_viz_b64 is not None:
                     matcher_debug["match_viz_b64"] = match_viz_b64
-                    matcher_debug["match_viz_format"] = self.options.frame_format
+                    matcher_debug["match_viz_format"] = self.run_config.atlas.frame_format
             if matcher_debug is not None and "mosaic_crop_bounds" not in matcher_debug:
                 search_bounds = _search_area_bounds(matcher_debug)
                 if search_bounds is not None:
@@ -1048,7 +1067,7 @@ class TestFlightRunner:
                 lat=float(state.lat),
                 lon=float(state.lon),
                 alt_m=float(state.alt_m),
-                fov_deg=self.options.fov_deg,
+                fov_deg=self.run_config.sim.fov_deg,
                 heading_deg=float(state.heading_deg),
             ),
             estimated_footprint=estimated_footprint,
