@@ -129,8 +129,13 @@ without human review.
      before starting.
 
 4. **[PLANNED — needs review] Split `TestFlightOptions`.**
-   - **Current:** one ~100-field god-config mixing sim + matcher + fusion +
-     scheduler + high_rate + realism + autopilot + datatest-seam flags.
+   - **Current (verified):** one **63-field** god-config (`TestFlightOptions`)
+     mixing sim + matcher + fusion + scheduler + high_rate + realism + autopilot
+     + datatest-seam flags. It is constructed at **16 call sites across 7 files**:
+     `Atlas/scripts/tile_viewer.py`, `vns/cli/run_test_flight.py`,
+     `vns/datatest/runner.py`, `vns/benchmark/flight_compare.py`, and the tests
+     `test_fix_gating.py`, `test_runtime_test_flight.py`,
+     `test_runtime_wiring.py`. All use flat keyword arguments.
    - **Target:** per-module dataclasses composed into one `RunConfig`:
      - `SimConfig` — route, duration, dt, record_hz, alt, fov, attitude warp.
      - `LowRateConfig` — matcher name, search radius, min_score, top_k,
@@ -142,11 +147,28 @@ without human review.
      - `AtlasConfig` — viz windows, b64 emission, frame inclusion.
      - `DataTestSeamConfig` — external_trajectory/external_frame_source/
        cfg_override (the additive default-OFF seam).
-   - **Migration:** keep `TestFlightOptions` as a thin compatibility shim that
-     builds a `RunConfig` from the flat kwargs, so every existing caller and
-     test keeps working while new code reads the grouped config. Only collapse
-     the shim once all callers are migrated.
-   - **Why plan-only:** `TestFlightOptions` is constructed by Atlas, the CLI,
-     DataTest, and many tests with flat keyword arguments; a field-by-field
-     migration that keeps every caller green is a multi-step task that should be
-     reviewed before starting.
+   - **Step-by-step migration (keep the suite green after each step):**
+     1. Add the 7 grouped dataclasses + a `RunConfig` that composes them, with
+        every field defaulted to today's `TestFlightOptions` default. New code
+        only.
+     2. Add `RunConfig.from_options(TestFlightOptions)` and
+        `TestFlightOptions.to_run_config()` mapping each flat field to its group.
+        Unit-test the round-trip (flat → grouped → flat is identity).
+     3. Internally, have `TestFlightRunner.__init__` build a `RunConfig` from the
+        incoming `TestFlightOptions` and read the grouped config everywhere in
+        the class body. `TestFlightOptions` stays the public input — no caller
+        changes yet. Run the full suite.
+     4. Migrate call sites one file at a time to construct grouped configs
+        directly (or a `RunConfig`), each followed by a green run. Order by risk:
+        tests first, then `flight_compare`, then `run_test_flight`, then
+        `datatest/runner`, then `Atlas/tile_viewer` last (UI-verified per the
+        "test Atlas UI like a user" rule).
+     5. Once all 16 sites are migrated, demote `TestFlightOptions` to a thin
+        deprecated shim (or remove it) — its only job becomes building a
+        `RunConfig` from flat kwargs for any stragglers.
+   - **Why plan-only this session:** 63 fields × 16 flat-kwarg call sites across
+     Atlas/CLI/DataTest/benchmark/tests is a genuinely cross-cutting change; the
+     compatibility-shim approach makes it *safe* but it is multi-step and must be
+     reviewed (especially the Atlas UI site) before starting. Per the task
+     priority, fully delivering tasks 1–2 + the safe parts of 3 and committing
+     this plan is preferred over a half-finished risky edit.
