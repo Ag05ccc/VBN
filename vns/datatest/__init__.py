@@ -31,15 +31,27 @@ from vns.datatest.ortho_tiler import ingest_ortho
 from vns.datatest.reference_db import ReferenceDB, build_reference_db
 from vns.datatest.runner import DataTestResult, run_datatest, run_datatest_pipeline
 from vns.datatest.visualize import render_datatest_map
+from vns.datatest.automation import (
+    CameraStreamCheck,
+    DataTestAutomationOptions,
+    DataTestAutomationReport,
+    ModeCheck,
+    run_datatest_automation,
+)
 
 __all__ = [
     "Bbox",
+    "CameraStreamCheck",
     "DataTestConfig",
+    "DataTestAutomationOptions",
+    "DataTestAutomationReport",
     "DataTestResult",
+    "ModeCheck",
     "ReferenceDB",
     "build_reference_db",
     "ingest_ortho",
     "render_datatest_map",
     "run_datatest",
+    "run_datatest_automation",
     "run_datatest_pipeline",
 ]

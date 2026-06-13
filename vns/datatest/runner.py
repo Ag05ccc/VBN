@@ -16,9 +16,11 @@ call. It imports existing modules ONLY; it never imports or edits
 
 from __future__ import annotations
 
+import gc
 import logging
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from vns.benchmark.real_dataset_runner import RealBenchmarkOptions, RealDataBenchmarkRunner
@@ -28,6 +30,44 @@ from vns.datatest.reference_db import build_reference_db
 from vns.simulation.camera_model import CameraModel
 
 logger = logging.getLogger(__name__)
+
+
+def _close_runtime_object(obj: Any) -> None:
+    close = getattr(obj, "close", None)
+    if callable(close):
+        close()
+
+
+def _release_runtime_models(runner: Any) -> None:
+    bundle = getattr(runner, "matcher_bundle", None)
+    if bundle is not None:
+        relocalizer = getattr(bundle, "relocalizer", None)
+        if relocalizer is not None:
+            _close_runtime_object(getattr(relocalizer, "descriptor_extractor", None))
+            _close_runtime_object(getattr(relocalizer, "verifier", None))
+            try:
+                relocalizer.descriptor_extractor = None
+            except Exception:
+                pass
+            try:
+                relocalizer.verifier = None
+            except Exception:
+                pass
+            bundle.relocalizer = None
+        for attr in ("extractor", "patch_extractor", "lightglue_matcher", "verifier"):
+            _close_runtime_object(getattr(bundle, attr, None))
+            try:
+                setattr(bundle, attr, None)
+            except Exception:
+                pass
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        logger.debug("Could not release runtime CUDA cache", exc_info=True)
 
 
 @dataclass
@@ -128,16 +168,28 @@ def _mode_flags(mode: str, cfg: DataTestConfig) -> dict:
     if mode == "low_rate":
         return dict(use_fusion=False, high_rate=False, low_rate_every_n=1)
     if mode == "high_rate":
-        return dict(use_fusion=True, high_rate=True, high_rate_backend="lightglue",
-                    high_rate_match_interval=5, low_rate_every_n=10 ** 9,
-                    low_rate_run_on_loss=False, fusion_gate_k=8.0)
+        return dict(use_fusion=True, high_rate=True, high_rate_backend=cfg.high_rate_backend,
+                    high_rate_match_interval=cfg.high_rate_match_interval, low_rate_every_n=10 ** 9,
+                    low_rate_run_on_loss=False, fusion_gate_k=cfg.fusion_gate_k)
     if mode == "fusion":
-        return dict(use_fusion=True, high_rate=True, high_rate_backend="lightglue",
-                    high_rate_match_interval=5, low_rate_every_n=5, fusion_gate_k=8.0)
+        return dict(use_fusion=True, high_rate=True, high_rate_backend=cfg.high_rate_backend,
+                    high_rate_match_interval=cfg.high_rate_match_interval,
+                    low_rate_every_n=max(1, int(cfg.low_rate_every_n)),
+                    low_rate_uncertainty_m=cfg.low_rate_uncertainty_m,
+                    low_rate_run_on_loss=cfg.low_rate_run_on_loss,
+                    fusion_gate_k=cfg.fusion_gate_k)
     raise ValueError(f"unknown mode {mode!r} (low_rate|high_rate|fusion)")
 
 
-def run_datatest_pipeline(cfg: DataTestConfig, mode: str = "fusion") -> DataTestResult:
+def run_datatest_pipeline(
+    cfg: DataTestConfig,
+    mode: str = "fusion",
+    *,
+    synth_camera: bool = False,
+    should_stop: Callable[[], bool] | None = None,
+    wait_if_paused: Callable[[], None] | None = None,
+    on_event: Callable[[Any], None] | None = None,
+) -> DataTestResult:
     """Drive the FULL VBN pipeline (low/high/fusion) on real data via TestFlightRunner.
 
     The dataset's GT track is the pose source (replayed, NOT fed as the estimate);
@@ -160,12 +212,35 @@ def run_datatest_pipeline(cfg: DataTestConfig, mode: str = "fusion") -> DataTest
     if cfg.derive_heading:
         seq = _inject_trajectory_heading(seq)
 
+    if should_stop is not None and should_stop():
+        raise RuntimeError("DataTest run stopped before reference build")
     refdb = build_reference_db(cfg, seq)
+    if should_stop is not None and should_stop():
+        raise RuntimeError("DataTest run stopped after reference build")
     poses = frames_to_nav_states(
         seq.frames, default_alt_m=cfg.default_alt_m,
         source=f"datatest:{cfg.dataset}:{seq.sequence_id}",
     )
-    frame_source = RealImageFrameSource([f.image_path for f in seq.frames])
+    # A/B render test: with synth_camera, leave external_frame_source=None so the
+    # runner renders each query FROM the reference mosaic (same domain as the
+    # index) -- isolates plumbing/geometry/param bugs from the real-camera vs
+    # satellite domain gap. Real photos otherwise.
+    # timestamps = the SAME t_sec values the trajectory NavStates carry, so the
+    # source is pose-keyed (idempotent per pose). The legacy cursor desyncs by
+    # one frame per low_rate fix in fusion/high_rate (matcher + coast tracker
+    # pull counts differ per step) -- the F1 frame/pose sync bug.
+    frame_source = (
+        None
+        if synth_camera
+        else RealImageFrameSource(
+            [f.image_path for f in seq.frames],
+            timestamps=[s.t_sec for s in poses],
+        )
+    )
+    use_runtime_gate = cfg.use_gate and cfg.matcher == "faiss"
+    runtime_top_k = cfg.top_k
+    if use_runtime_gate:
+        runtime_top_k = min(refdb.n_tiles, max(cfg.top_k, cfg.gate_top_k))
 
     opts = TestFlightOptions(
         cfg_override=refdb.cfg_dict,
@@ -174,38 +249,195 @@ def run_datatest_pipeline(cfg: DataTestConfig, mode: str = "fusion") -> DataTest
         matcher=cfg.matcher,
         fov_deg=cfg.fov_deg,
         search_radius_m=cfg.search_radius_m,
+        max_search_radius_m=cfg.max_search_radius_m,
+        top_k=runtime_top_k,
+        no_gate=not use_runtime_gate,
+        conf_threshold=cfg.gate_conf_threshold,
+        gate_max_speed_ms=cfg.gate_max_speed_ms,
+        gate_min_radius_m=cfg.gate_min_radius_m,
+        gate_margin=cfg.gate_margin,
+        gate_conf_ratio=cfg.gate_conf_ratio,
+        gate_select=cfg.gate_select,
         lightglue_verify=cfg.lightglue_verify,
+        fix_min_margin=cfg.fix_min_margin,
+        fix_uncertainty_m=cfg.fix_uncertainty_m,
+        fix_reacquire_after=cfg.fix_reacquire_after,
+        verify_min_inliers=cfg.verify_min_inliers,
+        verify_min_score=cfg.verify_min_score,
+        verify_search_radius_m=cfg.verify_search_radius_m,
+        verify_max_candidates=cfg.verify_max_candidates,
         match_gsd=cfg.match_gsd,
         high_rate_gsd_m=cfg.high_rate_gsd_m,
         use_gpu=True,
+        include_frames=True,
+        include_match_debug=cfg.include_match_debug,
         **_mode_flags(mode, cfg),
     )
     runner = TestFlightRunner(opts)
-    events = list(runner.iter_events())
+    if cfg.query_preprocess and getattr(runner.matcher_bundle, "mode", None) == "faiss":
+        from vns.datatest.query_preprocess import QueryImagePreprocessor, QueryPreprocessOptions
+
+        runner.matcher_bundle.query_preprocessor = QueryImagePreprocessor(
+            options=QueryPreprocessOptions(
+                enabled=True,
+                square=cfg.query_square,
+                match_gsd=cfg.query_match_gsd,
+                north_up=cfg.query_north_up,
+                canvas_px=cfg.query_canvas_px,
+            ),
+            tile_gsd_m=float(runner.mosaic.gsd_m),
+            fov_deg=cfg.fov_deg,
+        )
+    events = []
+    event_iter = iter(runner.iter_events())
+    while True:
+        if wait_if_paused is not None:
+            wait_if_paused()
+        if should_stop is not None and should_stop():
+            break
+        try:
+            event = next(event_iter)
+        except StopIteration:
+            break
+        if should_stop is not None and should_stop():
+            break
+        events.append(event)
+        if on_event is not None:
+            on_event(event)
     metrics = flight_metrics(events, elapsed_s=0.0, false_lock_threshold_m=cfg.false_lock_threshold_m)
+    metrics["diagnostics"] = _diagnostics_from_events(events)
 
     cfg.result_json.parent.mkdir(parents=True, exist_ok=True)
     _write_replay_json(cfg, seq, refdb, metrics, events, mode=mode)
     logger.info("DataTest pipeline mode=%s: CEP50=%s held=%s", mode,
                 metrics.get("cep50_m"), metrics.get("held_rate"))
-    return DataTestResult(
+    result = DataTestResult(
         dataset=cfg.dataset, sequence_id=seq.sequence_id, n_tiles=refdb.n_tiles,
         n_frames=len(seq.frames), evaluated_frames=metrics.get("evaluated_frames"),
         cep50_m=metrics.get("cep50_m"), cep90_m=metrics.get("cep90_m"),
         held_rate=metrics.get("held_rate"), passed=True, bbox=refdb.bbox,
         result_json=cfg.result_json, suite=None, events=events,
     )
+    _release_runtime_models(runner)
+    del runner
+    return result
+
+
+def _diagnostics_from_events(events: list) -> dict:
+    retrieval = []
+    query_pre = 0
+    held = 0
+    accepted = 0
+    for ev in events:
+        status = str(getattr(ev, "status", ""))
+        if status == "accepted":
+            accepted += 1
+        if status.startswith("held"):
+            held += 1
+        debug = getattr(ev, "matcher_debug", None) or {}
+        if not isinstance(debug, dict):
+            continue
+        if debug.get("query_preprocess"):
+            query_pre += 1
+        diag = debug.get("retrieval")
+        if isinstance(diag, dict):
+            retrieval.append(diag)
+
+    def finite(values):
+        vals = [float(v) for v in values if v is not None]
+        return vals
+
+    def mean(values):
+        vals = finite(values)
+        return None if not vals else sum(vals) / len(vals)
+
+    def pct(num: int, den: int) -> float | None:
+        return None if den <= 0 else num / den
+
+    n = len(retrieval)
+    nearest_in = sum(1 for d in retrieval if d.get("gt_nearest_in_topk"))
+    nearest_top1 = sum(1 for d in retrieval if d.get("gt_nearest_top1"))
+    topk_geo_500 = sum(1 for d in retrieval if (d.get("topk_best_error_m") is not None and float(d["topk_best_error_m"]) <= 500.0))
+    topk_geo_1000 = sum(1 for d in retrieval if (d.get("topk_best_error_m") is not None and float(d["topk_best_error_m"]) <= 1000.0))
+    return {
+        "frames": len(events),
+        "accepted": accepted,
+        "held": held,
+        "retrieval_frames": n,
+        "query_preprocess_frames": query_pre,
+        "gt_nearest_in_topk_rate": pct(nearest_in, n),
+        "gt_nearest_top1_rate": pct(nearest_top1, n),
+        "topk_geo_recall_500m": pct(topk_geo_500, n),
+        "topk_geo_recall_1000m": pct(topk_geo_1000, n),
+        "mean_top1_error_m": mean(d.get("top1_error_m") for d in retrieval),
+        "mean_topk_best_error_m": mean(d.get("topk_best_error_m") for d in retrieval),
+        "mean_gt_nearest_error_m": mean(d.get("gt_nearest_error_m") for d in retrieval),
+    }
 
 
 def _candidates(ev) -> list:
     """Top-K FAISS/retrieval candidate centers [[lat,lon],...] for the debug map."""
     out = []
     for c in (getattr(ev, "candidates", None) or [])[:5]:
-        lat = getattr(c, "lat", None)
-        lon = getattr(c, "lon", None)
+        if hasattr(c, "to_dict"):
+            d = c.to_dict()
+            lat = d.get("lat")
+            lon = d.get("lon")
+        else:
+            d = {}
+            lat = getattr(c, "lat", None)
+            lon = getattr(c, "lon", None)
         if lat is not None and lon is not None:
-            out.append([float(lat), float(lon)])
+            if d:
+                out.append(d)
+            else:
+                out.append([float(lat), float(lon)])
     return out
+
+
+def _event_payload(ev) -> dict:
+    """Serialize a runtime event for Atlas DataTest replay.
+
+    Keep the same shape as Atlas Test Flight recordings whenever possible so
+    the DataTest tab can reuse the Map/Replay debug renderers.
+    """
+    if hasattr(ev, "to_dict"):
+        return ev.to_dict()
+
+    tp = getattr(ev, "true_position", None)
+    ep = getattr(ev, "estimated_position", None)
+    return {
+        "frame_index": int(getattr(ev, "frame_index", 0)),
+        "total_frames": int(getattr(ev, "total_frames", 0)),
+        "t_sec": float(getattr(ev, "t_sec", getattr(ev, "frame_index", 0))),
+        "matcher": str(getattr(ev, "matcher", "")),
+        "status": str(getattr(ev, "status", "")),
+        "true_position": (
+            None if tp is None else {
+                "lat": float(tp.lat),
+                "lon": float(tp.lon),
+                "alt_m": getattr(tp, "alt_m", None),
+                "heading_deg": getattr(tp, "heading_deg", None),
+            }
+        ),
+        "estimated_position": (
+            None if ep is None else {
+                "lat": float(ep.lat),
+                "lon": float(ep.lon),
+                "alt_m": getattr(ep, "alt_m", None),
+                "heading_deg": getattr(ep, "heading_deg", None),
+            }
+        ),
+        "footprint": getattr(ev, "footprint", []) or [],
+        "estimated_footprint": getattr(ev, "estimated_footprint", None),
+        "error_m": getattr(ev, "error_m", None),
+        "candidates": _candidates(ev),
+        "matcher_debug": getattr(ev, "matcher_debug", None),
+        "zoom": getattr(ev, "zoom", None),
+        "uncertainty_m": getattr(ev, "uncertainty_m", None),
+        "low_rate_ran": getattr(ev, "low_rate_ran", True),
+        "schedule_reason": getattr(ev, "schedule_reason", None),
+    }
 
 
 def _write_replay_json(cfg: DataTestConfig, seq, refdb, per_seq: dict, events: list,
@@ -220,33 +452,75 @@ def _write_replay_json(cfg: DataTestConfig, seq, refdb, per_seq: dict, events: l
 
     pts = []
     frames = list(seq.frames)
+    from vns.runtime.footprint import camera_footprint_polygon
+
     for i, ev in enumerate(events):
-        tp = getattr(ev, "true_position", None)
-        ep = getattr(ev, "estimated_position", None)
+        event_data = _event_payload(ev)
+        tp = event_data.get("true_position")
+        ep = event_data.get("estimated_position")
         img = str(frames[i].image_path) if i < len(frames) else None
+        frame = frames[i] if i < len(frames) else None
+        alt_m = (
+            getattr(frame, "alt_m", None)
+            if frame is not None and getattr(frame, "alt_m", None) is not None
+            else cfg.default_alt_m
+        )
+        heading_deg = (
+            getattr(frame, "heading_deg", None)
+            if frame is not None and getattr(frame, "heading_deg", None) is not None
+            else (tp or {}).get("heading_deg") or 0.0
+        )
+        if tp is not None and not event_data.get("footprint"):
+            event_data["footprint"] = camera_footprint_polygon(
+                lat=float(tp["lat"]),
+                lon=float(tp["lon"]),
+                alt_m=float(alt_m),
+                fov_deg=cfg.fov_deg,
+                heading_deg=float(heading_deg),
+            )
+        if ep is not None and not event_data.get("estimated_footprint"):
+            event_data["estimated_footprint"] = camera_footprint_polygon(
+                lat=float(ep["lat"]),
+                lon=float(ep["lon"]),
+                alt_m=float(alt_m),
+                fov_deg=cfg.fov_deg,
+                heading_deg=float(heading_deg),
+            )
         pts.append({
             "i": i,
-            "frame_index": int(getattr(ev, "frame_index", i)),
-            "t_sec": float(getattr(ev, "t_sec", i)),
-            "gt": ([float(tp.lat), float(tp.lon)] if tp is not None else None),
-            "est": ([float(ep.lat), float(ep.lon)] if ep is not None else None),
-            "err": (None if getattr(ev, "error_m", None) is None else float(ev.error_m)),
-            "status": str(getattr(ev, "status", "")),
-            "cand": _candidates(ev),
+            "frame_index": int(event_data.get("frame_index", i)),
+            "t_sec": float(event_data.get("t_sec", i)),
+            "gt": ([float(tp["lat"]), float(tp["lon"])] if tp is not None else None),
+            "est": ([float(ep["lat"]), float(ep["lon"])] if ep is not None else None),
+            "err": (
+                None if event_data.get("error_m") is None
+                else float(event_data["error_m"])
+            ),
+            "status": str(event_data.get("status", "")),
+            "cand": event_data.get("candidates", []),
             "image": img,
+            "event": event_data,
         })
     payload = {
         "dataset": cfg.dataset,
         "sequence_id": seq.sequence_id,
-        "run": cfg.work_dir.name,
+        "run": cfg.result_dir.name,
+        "reference_run": cfg.work_dir.name,
+        "reference_source": cfg.reference_source,
+        "tile_source": cfg.tile_source,
         "mode": mode,
         "matcher": cfg.matcher,
         "backbone": cfg.backbone,
         "descriptor": cfg.descriptor,
         "zoom": cfg.zoom,
         "gated": bool(cfg.use_gate),
+        "gate_select": cfg.gate_select,
         "lightglue_verify": bool(cfg.lightglue_verify),
         "match_gsd": bool(cfg.match_gsd),
+        "query_preprocess": bool(cfg.query_preprocess),
+        "query_square": bool(cfg.query_square),
+        "query_match_gsd": bool(cfg.query_match_gsd),
+        "query_north_up": bool(cfg.query_north_up),
         "default_alt_m": cfg.default_alt_m,
         "fov_deg": cfg.fov_deg,
         "bbox": list(refdb.bbox),
@@ -257,15 +531,32 @@ def _write_replay_json(cfg: DataTestConfig, seq, refdb, per_seq: dict, events: l
         "held_rate": per_seq.get("held_rate"),
         "evaluated_frames": per_seq.get("evaluated_frames"),
         "mean_error_m": per_seq.get("mean_error_m"),
+        "diagnostics": per_seq.get("diagnostics") or {},
         "points": pts,
     }
-    out = cfg.work_dir / "datatest_replay.json"
+    out = cfg.replay_json
     out.write_text(json.dumps(payload), encoding="utf-8")
+    # Small sidecar with everything except the per-frame points: run listings
+    # (Atlas /api/datatest/runs) read THIS instead of json.loads-ing the full
+    # replay, which grows to 100s of MB with per-frame debug images.
+    summary = {k: v for k, v in payload.items() if k != "points"}
+    (out.parent / "datatest_summary.json").write_text(
+        json.dumps(summary, indent=2), encoding="utf-8"
+    )
     return out
 
 
-def run_datatest(cfg: DataTestConfig) -> DataTestResult:
+def run_datatest(
+    cfg: DataTestConfig,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+    wait_if_paused: Callable[[], None] | None = None,
+) -> DataTestResult:
     """Run one real-flight DataTest and return a CEP summary."""
+    if wait_if_paused is not None:
+        wait_if_paused()
+    if should_stop is not None and should_stop():
+        raise RuntimeError("DataTest run stopped before start")
     adapter = _build_adapter(cfg.dataset, cfg.dataset_root)
     sequences = adapter.load_sequences()
     seq = _select_sequence(sequences, cfg.sequence_id)
@@ -328,6 +619,10 @@ def run_datatest(cfg: DataTestConfig) -> DataTestResult:
         ),
     )
     suite = runner.run()
+    if wait_if_paused is not None:
+        wait_if_paused()
+    if should_stop is not None and should_stop():
+        raise RuntimeError("DataTest run stopped")
 
     cfg.result_json.parent.mkdir(parents=True, exist_ok=True)
     suite.save_json(cfg.result_json)

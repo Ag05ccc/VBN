@@ -308,16 +308,25 @@ def _match_faiss(
             matchers.extractor, matchers.faiss_idx, verifier=matchers.verifier
         )
     relocalizer.top_k = options.top_k  # runtime retrieval depth
+    query_frame = frame
+    if matchers.query_preprocessor is not None:
+        query_frame = matchers.query_preprocessor(frame, state)
 
     prior_state = FusedNavigationState(
         timestamp_s=float(state.t_sec),
         alt_m=float(state.alt_m),
         heading_deg=float(state.heading_deg),
     )
-    measurement = relocalizer.localize(frame, timestamp_s=float(state.t_sec), prior_state=prior_state)
+    measurement = relocalizer.localize(
+        query_frame,
+        timestamp_s=float(state.t_sec),
+        prior_state=prior_state,
+    )
     details = measurement.debug.details if measurement.debug is not None else {}
     raw_matches = list(details.get("retrieval_matches", []))
     gate_radius = gate.gate_radius_m(state.t_sec) if gate is not None else None
+    preprocess_debug = getattr(matchers.query_preprocessor, "last_debug", None)
+    retrieval_debug = _retrieval_debug(raw_matches, state, matchers)
 
     if matchers.verifier is not None:
         # Verify path: the relocalizer ran the LightGlue verifier. Mirror the old
@@ -327,6 +336,10 @@ def _match_faiss(
             "verifier": getattr(matchers.verifier, "name", "verifier"),
             "verification": details.get("verification_debug") or {},
         }
+        if preprocess_debug:
+            debug["query_preprocess"] = preprocess_debug
+        if retrieval_debug:
+            debug["retrieval"] = retrieval_debug
         if not measurement.accepted or measurement.best is None:
             return MatchResult.held(
                 measurement.status or "held_verifier", raw_matches, gate_radius, debug=debug
@@ -335,6 +348,11 @@ def _match_faiss(
         return MatchResult.accepted(refined, raw_matches, gate_radius, debug=debug)
 
     # No-verifier path: spatial gate selects 'best' from the raw FAISS top-K.
+    debug = {"type": "faiss"}
+    if preprocess_debug:
+        debug["query_preprocess"] = preprocess_debug
+    if retrieval_debug:
+        debug["retrieval"] = retrieval_debug
     if gate is not None:
         best, _, status = gate.filter(raw_matches, t_sec=state.t_sec)
     else:
@@ -342,8 +360,57 @@ def _match_faiss(
         status = "accepted" if best is not None else "held_no_match"
 
     if best is None:
-        return MatchResult.held(status, raw_matches, gate_radius)
-    return MatchResult.accepted(best, raw_matches, gate_radius)
+        return MatchResult.held(status, raw_matches, gate_radius, debug=debug)
+    return MatchResult.accepted(best, raw_matches, gate_radius, debug=debug)
+
+
+def _retrieval_debug(raw_matches: list[dict], state: Any, matchers: MatcherBundle) -> dict[str, Any]:
+    if not raw_matches:
+        return {"top_k": 0}
+    out: dict[str, Any] = {"top_k": len(raw_matches)}
+
+    candidate_errors: list[float] = []
+    best_i = -1
+    best_err = float("inf")
+    for i, match in enumerate(raw_matches):
+        err = haversine_m(state.lat, state.lon, match["lat_center"], match["lon_center"])
+        candidate_errors.append(float(err))
+        if err < best_err:
+            best_err = float(err)
+            best_i = i
+    out["top1_error_m"] = candidate_errors[0]
+    out["topk_best_error_m"] = best_err
+    out["topk_best_rank"] = int(raw_matches[best_i].get("rank", best_i)) if best_i >= 0 else None
+    out["topk_best_tile_id"] = raw_matches[best_i].get("tile_id") if best_i >= 0 else None
+
+    faiss_idx = getattr(matchers, "faiss_idx", None)
+    tile_ids = getattr(faiss_idx, "_tile_ids", None)
+    lats = getattr(faiss_idx, "_lat_centers", None)
+    lons = getattr(faiss_idx, "_lon_centers", None)
+    if tile_ids is None or lats is None or lons is None or len(tile_ids) == 0:
+        return out
+
+    nearest_idx = 0
+    nearest_err = float("inf")
+    for i, (lat, lon) in enumerate(zip(lats, lons)):
+        err = haversine_m(state.lat, state.lon, float(lat), float(lon))
+        if err < nearest_err:
+            nearest_err = float(err)
+            nearest_idx = i
+
+    nearest_tile_id = int(tile_ids[nearest_idx])
+    nearest_rank = None
+    for i, match in enumerate(raw_matches):
+        if int(match.get("tile_id", -1)) == nearest_tile_id:
+            nearest_rank = int(match.get("rank", i))
+            break
+
+    out["gt_nearest_tile_id"] = nearest_tile_id
+    out["gt_nearest_error_m"] = nearest_err
+    out["gt_nearest_rank"] = nearest_rank
+    out["gt_nearest_in_topk"] = nearest_rank is not None
+    out["gt_nearest_top1"] = nearest_rank == 0
+    return out
 
 
 def _refined_match_from_candidate(candidate: Any) -> dict:

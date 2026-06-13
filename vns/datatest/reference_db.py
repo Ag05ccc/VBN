@@ -47,6 +47,7 @@ class ReferenceDB:
     cfg_dict: dict[str, Any]
     bbox: Bbox
     n_tiles: int
+    reference_source: str = "dataset_ortho"
 
 
 def bbox_from_sequence(sequence: Any) -> Bbox:
@@ -104,7 +105,7 @@ def _bbox_from_map_filename(map_path: Path) -> Bbox | None:
 
 def build_reference_db(cfg: DataTestConfig, sequence: Any) -> ReferenceDB:
     """Build (or reuse cached) reference mosaic + matcher bundle for ``sequence``."""
-    if sequence.satellite_map_path is None:
+    if cfg.reference_source == "dataset_ortho" and sequence.satellite_map_path is None:
         raise ValueError(
             f"Sequence {sequence.sequence_id!r} has no satellite_map_path; "
             "cannot build a reference DB."
@@ -117,7 +118,7 @@ def build_reference_db(cfg: DataTestConfig, sequence: Any) -> ReferenceDB:
     db = TileDatabase(cfg.db_path)
 
     need_tiles = cfg.rebuild or db.count(zoom=cfg.zoom) == 0
-    if need_tiles:
+    if need_tiles and cfg.reference_source == "dataset_ortho":
         logger.info("Tiling reference ortho %s at z%d ...", sequence.satellite_map_path, cfg.zoom)
         n = ingest_ortho(
             sequence.satellite_map_path,
@@ -131,6 +132,26 @@ def build_reference_db(cfg: DataTestConfig, sequence: Any) -> ReferenceDB:
             raise ValueError(
                 "ortho tiling produced 0 tiles -- check the bbox / subwindow vs the ortho extent."
             )
+    elif need_tiles and cfg.reference_source == "atlas_esri":
+        logger.info("Downloading Atlas/Esri reference tiles for %s at z%d ...", sequence.sequence_id, cfg.zoom)
+        from vns.tiles.downloader import download_tiles
+
+        n = db.insert_tiles(
+            download_tiles(
+                lat_min=bbox[0],
+                lat_max=bbox[1],
+                lon_min=bbox[2],
+                lon_max=bbox[3],
+                zoom=cfg.zoom,
+                output_dir=cfg.tiles_dir,
+                source=cfg.tile_source,
+                image_format="png",
+                delay=0.05,
+                overwrite=cfg.rebuild,
+            )
+        )
+        if n == 0:
+            raise ValueError("Atlas/Esri tile download produced 0 tiles -- check network/source/bbox.")
     else:
         logger.info("Reusing %d cached z%d tiles in %s", db.count(zoom=cfg.zoom), cfg.zoom, cfg.db_path)
 
@@ -146,7 +167,14 @@ def build_reference_db(cfg: DataTestConfig, sequence: Any) -> ReferenceDB:
         ),
     )
 
-    build_faiss_index(cfg_dict, FaissIndexOptions(use_gpu=cfg.use_gpu_faiss))
+    if need_tiles or cfg.rebuild or not (cfg.index_path.exists() and cfg.metadata_path.exists()):
+        build_faiss_index(cfg_dict, FaissIndexOptions(use_gpu=cfg.use_gpu_faiss))
+    else:
+        logger.info(
+            "Reusing cached FAISS index %s and metadata %s",
+            cfg.index_path,
+            cfg.metadata_path,
+        )
 
     mosaic = TileMosaic.build(db, cfg.zoom, bounds=bbox)
 
@@ -179,4 +207,5 @@ def build_reference_db(cfg: DataTestConfig, sequence: Any) -> ReferenceDB:
         cfg_dict=cfg_dict,
         bbox=bbox,
         n_tiles=db.count(zoom=cfg.zoom),
+        reference_source=cfg.reference_source,
     )

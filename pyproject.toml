@@ -52,6 +52,7 @@ vns-run-benchmark = "vns.cli.run_benchmark:main"
 vns-view-benchmark = "vns.cli.view_benchmark:main"
 vns-run-test-flight = "vns.cli.run_test_flight:main"
 vns-query-low-rate = "vns.cli.query_low_rate:main"
+vns-run-datatest-check = "vns.cli.run_datatest_check:main"
 
 [tool.setuptools.packages.find]
 include = ["vns*"]

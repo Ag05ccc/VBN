@@ -36,8 +36,10 @@ class DataTestConfig:
     sequence_id   : which sequence/AOI to fly (e.g. "03"); ``None`` -> first.
     zoom          : Web-Mercator zoom to slice the reference ortho into. z15 is
                     the matcher's documented sweet spot (~4 m/px).
-    work_dir      : where the per-run reference DB artifacts live; defaults to
+    work_dir      : where the reusable reference DB artifacts live; defaults to
                     ``data/datatest/<dataset>_<seq>_z<zoom>/``.
+    result_dir    : where the per-run replay/result JSON is written. Defaults
+                    to ``work_dir`` for CLI/backward compatibility.
     rebuild       : force re-tile + re-extract + re-index (else reuse cache).
 
     Smoke / subset knobs (prove the path end-to-end fast, before the full run):
@@ -52,11 +54,21 @@ class DataTestConfig:
     sequence_id: str | None = None
     zoom: int = 15
     work_dir: Path | None = None
+    result_dir: Path | None = None
+    # Reference imagery used by the matcher:
+    #   dataset_ortho -> UAV-VisLoc/AerialVL shipped satellite map
+    #   atlas_esri    -> public Esri tiles downloaded by Atlas-style XYZ tiling
+    reference_source: str = "dataset_ortho"
+    tile_source: str = "esri"
 
     # -- feature/descriptor stack (matches the low_rate VLAD path) -----------
     backbone: str = "dinov3"
     model: str = "dinov3_vitl16_sat493m"
     descriptor: str = "vlad"
+    # Optional model asset for non-default backbones: Game4Loc/Sample4Geo
+    # fine-tuned checkpoint (.pth) or the AnyLoc VLAD vocabulary (cluster
+    # centers). Unused by the dinov3 default.
+    checkpoint: Path | None = None
     input_size: int = 256
     batch_size: int = 4
     device: str = "auto"
@@ -69,15 +81,36 @@ class DataTestConfig:
     fov_deg: float = 60.0
     default_alt_m: float = 466.0
     search_radius_m: float = 2000.0
+    max_search_radius_m: float | None = None
     top_k: int = 10
     false_lock_threshold_m: float = 200.0
     max_cep90_m: float | None = None  # None -> sanity-only grading (finite CEP)
     lightglue_verify: bool = False
+    # Fusion fix gating (F2): margin gate threshold on the top2-top1 FAISS
+    # distance gap, and the uncertainty fallback that arms the innovation gate.
+    # Both None = OFF (pre-F2 behavior).
+    fix_min_margin: float | None = None
+    fix_uncertainty_m: float | None = None
+    fix_reacquire_after: int | None = None
+    include_match_debug: bool = True
     match_gsd: bool = False
+    # Query-only preprocessing for real UAV photos before FAISS descriptor
+    # extraction. Camera/debug panels still show the raw image.
+    query_preprocess: bool = False
+    query_square: bool = True
+    query_match_gsd: bool = True
+    query_north_up: bool = True
+    query_canvas_px: int = 256
     # high_rate frame-to-frame tracker ground-sampling (m/px) for the real query
     # frame; None -> the tracker derives it. (Real drone-frame GSD differs from the
     # reference mosaic GSD -- a documented tuning knob.)
     high_rate_gsd_m: float | None = None
+    high_rate_backend: str = "lightglue"
+    high_rate_match_interval: int = 5
+    fusion_gate_k: float = 8.0
+    low_rate_every_n: int = 5
+    low_rate_uncertainty_m: float | None = None
+    low_rate_run_on_loss: bool = True
     # LightGlue-verify reranks the top-N FAISS candidates by geometric inliers and
     # refines the winner sub-tile. N must be deep enough to contain the correct
     # tile (recall@5 is low cross-domain) -> default 20, with a wider search radius.
@@ -93,13 +126,16 @@ class DataTestConfig:
     # faiss runs CPU-only here (no faiss-gpu wheel); keep it explicit + deterministic.
     use_gpu_faiss: bool = False
 
-    # -- spatial gating (tracking mode -- the real VNS operating mode) --------
-    # A real UAV tracks continuously: each fix is gated to a neighbourhood of the
-    # previous one (max-speed reachable region), instead of re-localizing globally
-    # every frame. This is the dominant cross-domain CEP lever (measured ~2.4 km
-    # ungated -> ~0.78 km gated on UAV-VisLoc 03). Requires DENSE frames (stride 1)
-    # so consecutive gates overlap; the gate self-tracks via SpatialGate.filter.
-    use_gate: bool = True
+    # -- spatial gating (tracking mode) --------------------------------------
+    # DEFAULT OFF: empirically the self-tracking SpatialGate DIVERGES on this
+    # data and is 2-8x WORSE than ungated -- it diverges even on SYNTHETIC
+    # camera frames rendered from the reference map (real CEP50 ~2.5km ungated
+    # -> ~5km gated; synth ~0.26km ungated -> ~5km gated, z16/2026-06-01). The
+    # gate self-references (its centre jumps to the last selected TILE CENTRE,
+    # with no motion/dead-reckoning anchor), so one bad cross-domain fix drags
+    # it off-track with no recovery. It needs a velocity/IMU prior to anchor it
+    # (a fusion redesign) before it helps. Leave OFF until then.
+    use_gate: bool = False
     gate_max_speed_ms: float = 80.0
     gate_min_radius_m: float = 300.0
     gate_margin: float = 1.5
@@ -108,6 +144,7 @@ class DataTestConfig:
     # High default ~ disabled (L2 on unit-norm VLAD is in [0,2]); tune down later.
     gate_conf_threshold: float = 10.0
     gate_conf_ratio: float = 1.0  # 1.0 -> ambiguity ratio test effectively off
+    gate_select: str = "rank"
     # When gating, the gate must see the full local candidate set; retrieval depth
     # is bumped to at least this (capped at the tile count) so the correct tile is
     # in the pool for the spatial gate to pick.
@@ -122,11 +159,22 @@ class DataTestConfig:
     def __post_init__(self) -> None:
         self.dataset_root = Path(self.dataset_root)
         self.vlad_codebook = Path(self.vlad_codebook)
+        if self.reference_source not in {"dataset_ortho", "atlas_esri"}:
+            raise ValueError("reference_source must be 'dataset_ortho' or 'atlas_esri'")
+        if self.gate_select not in {"rank", "nearest"}:
+            raise ValueError("gate_select must be 'rank' or 'nearest'")
+        if self.checkpoint is not None:
+            self.checkpoint = Path(self.checkpoint)
         if self.work_dir is None:
             seq = self.sequence_id or "all"
-            self.work_dir = Path("data/datatest") / f"{self.dataset}_{seq}_z{self.zoom}"
+            source_tag = "" if self.reference_source == "dataset_ortho" else f"_{self.reference_source}"
+            # Non-default descriptors get their own work_dir: features.h5 /
+            # faiss.index are per-model and must not clobber the dinov3 caches.
+            backbone_tag = "" if self.backbone == "dinov3" else f"_{self.backbone}"
+            self.work_dir = Path("data/datatest") / f"{self.dataset}_{seq}_z{self.zoom}{source_tag}{backbone_tag}"
         else:
             self.work_dir = Path(self.work_dir)
+        self.result_dir = self.work_dir if self.result_dir is None else Path(self.result_dir)
 
     # -- paths ---------------------------------------------------------------
 
@@ -152,7 +200,11 @@ class DataTestConfig:
 
     @property
     def result_json(self) -> Path:
-        return self.work_dir / "datatest_result.json"
+        return self.result_dir / "datatest_result.json"
+
+    @property
+    def replay_json(self) -> Path:
+        return self.result_dir / "datatest_replay.json"
 
     # -- pipeline config dict -------------------------------------------------
 
@@ -184,6 +236,7 @@ class DataTestConfig:
                 "backbone": self.backbone,
                 "model": self.model,
                 "descriptor": self.descriptor,
+                "checkpoint": None if self.checkpoint is None else str(self.checkpoint),
                 "input_size": int(self.input_size),
                 "batch_size": int(self.batch_size),
                 "device": self.device,

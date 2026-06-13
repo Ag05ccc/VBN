@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -69,6 +69,9 @@ class MatcherBundle:
     # Unified low-rate relocalizer (DescriptorFaissRelocalizer). The single real
     # path the FAISS runtime drives: retrieval + optional verify -> LowRateMeasurement.
     relocalizer: Any = None
+    # Optional query-only image transform. This is deliberately not a frame source
+    # transform so live camera/debug views can keep showing the raw camera frame.
+    query_preprocessor: Callable[[Any, Any], Any] | None = None
 
 
 def build_matcher_bundle(
