@@ -66,6 +66,20 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class TestFlightOptions:
+    """Thin flat-kwarg compatibility shim over :class:`~vns.runtime.run_config.RunConfig`.
+
+    Historically this was the 63-field god-config the whole runtime read directly.
+    The runtime now consumes the grouped :class:`RunConfig`; this class survives only
+    as the ergonomic flat-keyword entry point (and the back-compat ``runner.options``
+    view). Its job is to map flat kwargs to a ``RunConfig`` via :meth:`to_run_config`;
+    :meth:`from_run_config` is the inverse. Prefer constructing a ``RunConfig`` (with
+    its per-module sub-configs) in new code; reach for these flat kwargs only when a
+    call site is more readable as a flat dict (e.g. dynamic per-mode flag sets).
+
+    The flat field set is kept in lock-step with ``RunConfig`` by the round-trip
+    identity test in ``tests/test_run_config.py``.
+    """
+
     config: str | Path = "atlas_local"
     tile_zoom: int | None = None
     matcher: str = "template"
@@ -187,6 +201,15 @@ class TestFlightOptions:
 
         return RunConfig.from_options(self)
 
+    @classmethod
+    def from_run_config(cls, run_config: "RunConfig") -> "TestFlightOptions":
+        """Flatten a grouped :class:`RunConfig` back to the flat shim.
+
+        Inverse of :meth:`to_run_config`; lets a grouped config be rendered as the
+        flat keyword view (e.g. for back-compat ``runner.options``).
+        """
+        return cls(**run_config.to_flat())
+
 
 @dataclass(frozen=True)
 class TestFlightRunResult:
@@ -247,7 +270,7 @@ class TestFlightRunner:
         # read/assign runner.options, the run_config property fallback).
         if isinstance(options, _RunConfig):
             self._run_config = options
-            self.options = TestFlightOptions(**options.to_flat())
+            self.options = TestFlightOptions.from_run_config(options)
         else:
             self.options = options
             self._run_config = options.to_run_config()

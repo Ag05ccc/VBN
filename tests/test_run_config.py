@@ -120,6 +120,28 @@ def test_from_options_routes_fields_to_groups() -> None:
     assert rc.datatest.external_trajectory == ("a",)
 
 
+def test_from_run_config_is_inverse_of_to_run_config() -> None:
+    opt = TestFlightOptions(
+        matcher="faiss",
+        use_fusion=True,
+        low_rate_every_n=5,
+        high_rate=True,
+        autopilot_inject=True,
+        external_trajectory=("a",),
+        top_k=9,
+    )
+    rc = opt.to_run_config()
+    assert TestFlightOptions.from_run_config(rc) == opt
+
+
+def test_grouped_to_flat_to_grouped_identity() -> None:
+    rc = RunConfig.from_options(
+        TestFlightOptions(matcher="faiss", high_rate=True, use_fusion=True)
+    )
+    round_tripped = TestFlightOptions.from_run_config(rc).to_run_config()
+    assert round_tripped == rc
+
+
 def test_run_config_is_excluded_from_pytest_collection() -> None:
     # RunConfig/groups must not be mistaken for test classes (no __test__=False
     # needed because they don't start with "Test"), but TestFlightOptions does.
