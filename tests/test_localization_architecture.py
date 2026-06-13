@@ -313,3 +313,86 @@ def test_fusion_innovation_gate_rejects_outlier() -> None:
     s3 = fusion.correct(outlier, gate_k=None)
     assert s3.status == "corrected"
     assert abs(s3.lat - 39.5013) < 1e-6
+
+
+class _FakeDescriptor:
+    def extract_one(self, frame):
+        return np.array([1.0, 0.0], dtype=np.float32)
+
+
+class _FakeIndex:
+    def query(self, descriptor, top_k):
+        return [
+            {"rank": 0, "tile_id": 7, "lat_center": 38.1, "lon_center": 34.2, "distance": 0.0},
+        ]
+
+
+def test_registry_lists_known_backends() -> None:
+    from vns.localization.low_rate.registry import available_low_rate_relocalizers
+
+    names = available_low_rate_relocalizers()
+    assert "descriptor_faiss" in names
+    assert "dinov2_faiss" in names
+    assert "dinov3_vlad" in names
+
+
+def test_registry_builds_protocol_satisfying_backend() -> None:
+    from vns.localization.low_rate.base import LowRateRelocalizerProtocol
+    from vns.localization.low_rate.registry import build_low_rate_relocalizer
+
+    # Default name -> descriptor_faiss; usable through the protocol surface.
+    reloc: LowRateRelocalizerProtocol = build_low_rate_relocalizer(
+        extractor=_FakeDescriptor(), index=_FakeIndex(), top_k=1
+    )
+    assert reloc.name == "descriptor_faiss"
+    measurement = reloc.localize(None, timestamp_s=1.0)
+    assert measurement.accepted
+    assert measurement.best is not None
+    assert measurement.best.source_id == 7
+
+
+def test_registry_named_backend_matches_direct_construction() -> None:
+    from vns.localization.low_rate.registry import build_low_rate_relocalizer
+
+    reloc = build_low_rate_relocalizer(
+        "dinov2_faiss", extractor=_FakeDescriptor(), index=_FakeIndex(), top_k=1
+    )
+    assert isinstance(reloc, DINOv2FaissRelocalizer)
+    assert reloc.name == "dinov2_faiss"
+
+
+def test_registry_rejects_unknown_name() -> None:
+    import pytest
+
+    from vns.localization.low_rate.registry import build_low_rate_relocalizer
+
+    with pytest.raises(ValueError):
+        build_low_rate_relocalizer(
+            "does_not_exist", extractor=_FakeDescriptor(), index=_FakeIndex()
+        )
+
+
+def test_registry_allows_runtime_registration() -> None:
+    from vns.localization.low_rate.registry import (
+        available_low_rate_relocalizers,
+        build_low_rate_relocalizer,
+        register_low_rate_relocalizer,
+    )
+
+    sentinel = object()
+    register_low_rate_relocalizer(
+        "_test_custom", lambda extractor, index, verifier, top_k: sentinel
+    )
+    try:
+        assert "_test_custom" in available_low_rate_relocalizers()
+        assert (
+            build_low_rate_relocalizer(
+                "_test_custom", extractor=_FakeDescriptor(), index=_FakeIndex()
+            )
+            is sentinel
+        )
+    finally:
+        # Keep the global registry clean for other tests.
+        from vns.localization.low_rate import registry as _registry
+
+        _registry._REGISTRY.pop("_test_custom", None)

@@ -257,9 +257,22 @@ def _build_faiss_matcher(
     # Build the relocalizer ONCE (models already loaded above) so the runtime
     # drives a single localize() path. top_k is overridden per-frame from the
     # runtime FrameMatchOptions, so the build-time value is only a fallback.
-    from vns.localization.low_rate.descriptor_faiss_relocalizer import DescriptorFaissRelocalizer
+    #
+    # Go through the low-rate registry rather than importing a concrete class:
+    # "swap the low-rate algorithm" = "select a different registered name", and
+    # the runtime depends on LowRateRelocalizerProtocol, not on one class. The
+    # default name reproduces the previously inlined DescriptorFaissRelocalizer
+    # exactly (same args), so this is a pure path-unification, not a behavior
+    # change. A future config field can plumb a non-default name through here.
+    from vns.localization.low_rate.registry import build_low_rate_relocalizer
 
-    relocalizer = DescriptorFaissRelocalizer(extractor, faiss_idx, verifier=verifier, top_k=10)
+    relocalizer = build_low_rate_relocalizer(
+        cfg.get("matching", {}).get("low_rate_relocalizer"),
+        extractor=extractor,
+        index=faiss_idx,
+        verifier=verifier,
+        top_k=10,
+    )
 
     return MatcherBundle(
         mode="faiss",

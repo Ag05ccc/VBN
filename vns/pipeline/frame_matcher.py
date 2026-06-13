@@ -302,10 +302,14 @@ def _match_faiss(
     relocalizer = matchers.relocalizer
     if relocalizer is None:
         # Lazy fallback (e.g. unit tests that build a bundle without a relocalizer).
-        from vns.localization.low_rate.descriptor_faiss_relocalizer import DescriptorFaissRelocalizer
+        # Go through the same registry seam the factory uses so there is one place
+        # that decides which low-rate backend is constructed.
+        from vns.localization.low_rate.registry import build_low_rate_relocalizer
 
-        relocalizer = DescriptorFaissRelocalizer(
-            matchers.extractor, matchers.faiss_idx, verifier=matchers.verifier
+        relocalizer = build_low_rate_relocalizer(
+            extractor=matchers.extractor,
+            index=matchers.faiss_idx,
+            verifier=matchers.verifier,
         )
     relocalizer.top_k = options.top_k  # runtime retrieval depth
     query_frame = frame
