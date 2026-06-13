@@ -140,16 +140,59 @@ class UAVVisLocAdapter:
 
     @staticmethod
     def _find_satellite(aoi_dir: Path) -> Path | None:
-        """Locate satelliteNN.tif (tolerant of extension/casing)."""
+        """Locate satelliteNN.tif (tolerant of extension/casing).
+
+        Regression guard (P09 lesson): some AOIs ship the ortho as MULTIPLE
+        partial files (e.g. ``satellite09_01-01.tif`` ... a 2x2 mosaic) while
+        the range CSV georeferences the FULL area. Silently picking the first
+        hit stretched one quadrant over the whole bbox and broke every P09
+        benchmark. An exact-named single file (``satellite{NN}.*``) is always
+        trusted; an ambiguous multi-file fallback now refuses loudly (the AOI
+        is listed map-less) instead of returning a wrong map.
+        """
+        exts = (".tif", ".tiff", ".png", ".jpg", ".jpeg")
         for pattern in (f"satellite{aoi_dir.name}.*", "satellite*.*", "*.tif", "*.tiff"):
             hits = sorted(
                 p
                 for p in aoi_dir.glob(pattern)
-                if p.is_file() and p.suffix.lower() in (".tif", ".tiff", ".png", ".jpg", ".jpeg")
+                if p.is_file() and p.suffix.lower() in exts
             )
-            if hits:
-                return hits[0]
+            if not hits:
+                continue
+            if len(hits) > 1:
+                logger.error(
+                    "UAV-VisLoc AOI %s: %d satellite map candidates match %r (%s) -- "
+                    "this looks like a multipart mosaic; refusing to guess. Stitch them "
+                    "into a single satellite%s.tif spanning the range-CSV bbox "
+                    "(see tests/_artifacts/clx_p09_stitch.py) and re-run.",
+                    aoi_dir.name, len(hits), pattern,
+                    ", ".join(p.name for p in hits),
+                    aoi_dir.name,
+                )
+                return None
+            UAVVisLocAdapter._warn_if_degenerate(hits[0])
+            return hits[0]
         return None
+
+    @staticmethod
+    def _warn_if_degenerate(map_path: Path) -> None:
+        """Flag suspiciously small map files (P07 ships a 2 MB stub whose tiling
+        yields 0 tiles). Header-only check; never blocks."""
+        try:
+            from PIL import Image
+
+            Image.MAX_IMAGE_PIXELS = None  # orthos are ~1e9 px; same setting as the tiler
+            with Image.open(map_path) as im:
+                w, h = im.size
+            size_mb = map_path.stat().st_size / 1e6
+            if min(w, h) < 512:
+                logger.warning(
+                    "UAV-VisLoc map %s looks degenerate (%dx%d px, %.1f MB) -- "
+                    "likely a broken/incomplete release file; tiling will under-produce.",
+                    map_path, w, h, size_mb,
+                )
+        except Exception as exc:  # pragma: no cover - unreadable header
+            logger.warning("UAV-VisLoc map %s could not be probed: %s", map_path, exc)
 
     # -- parsing ---------------------------------------------------------
 
