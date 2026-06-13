@@ -128,10 +128,37 @@ without human review.
      pipeline result — a non-trivial reconciliation that should be reviewed
      before starting.
 
-4. **[PLANNED — needs review] Split `TestFlightOptions`.**
-   - **Current (verified):** one **63-field** god-config (`TestFlightOptions`)
+4. **[DONE] Split `TestFlightOptions`.** Executed in full (5 steps, suite green
+   after each commit):
+   - `vns/runtime/run_config.py` now holds the 7 per-module dataclasses
+     (`SimConfig`, `LowRateConfig`, `HighRateConfig`, `FusionConfig`,
+     `SchedulerConfig`, `AtlasConfig`, `DataTestSeamConfig`) composed into
+     `RunConfig`. Every field defaults to the old `TestFlightOptions` default and
+     the flat<->grouped round-trip is identity (`tests/test_run_config.py`).
+   - `TestFlightRunner.__init__` accepts **either** a flat `TestFlightOptions`
+     **or** a grouped `RunConfig`, normalizes to a `RunConfig`, and the class
+     body reads the grouped config (`self.run_config.<group>.<field>`).
+   - All 16 call sites route through `RunConfig`: the production/benchmark/CLI/
+     Atlas/freeze-oracle sites build a flat `TestFlightOptions` and hand the
+     runner `options.to_run_config()`; `tests/test_runtime_wiring.py` builds a
+     `RunConfig` directly. The flat-kwarg builder is retained intentionally where
+     a call site reads better as a flat dict (e.g. the DataTest per-mode
+     `_mode_flags` set that spans several groups; the bypass-construction and
+     pure-defaults unit tests in `test_runtime_test_flight.py` / `test_fix_gating.py`).
+   - `TestFlightOptions` is now a **documented thin shim** over `RunConfig`
+     (`to_run_config` / `from_run_config`); not removed because it remains the
+     ergonomic flat entry point, the back-compat `runner.options` view, and the
+     surface the `object.__new__`-bypass unit tests assign directly.
+   - **NEEDS HUMAN UI VERIFICATION:** the Atlas site
+     (`Atlas/scripts/tile_viewer.py`, `_stream_route` runner construction) is the
+     one migrated call site not covered by an automated test. Verify the live
+     DataTest/test-flight page in a real (headless) browser per the "test Atlas UI
+     like a user" rule — a green import does not prove the page renders/streams.
+
+   - **Original plan / pre-refactor state (kept for reference):** one **63-field**
+     god-config (`TestFlightOptions`)
      mixing sim + matcher + fusion + scheduler + high_rate + realism + autopilot
-     + datatest-seam flags. It is constructed at **16 call sites across 7 files**:
+     + datatest-seam flags. It was constructed at **16 call sites across 7 files**:
      `Atlas/scripts/tile_viewer.py`, `vns/cli/run_test_flight.py`,
      `vns/datatest/runner.py`, `vns/benchmark/flight_compare.py`, and the tests
      `test_fix_gating.py`, `test_runtime_test_flight.py`,
