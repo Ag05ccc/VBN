@@ -89,30 +89,44 @@ without human review.
    Behavior is unchanged (the registry returns the same class the factory
    already builds).
 
-3. **[PLANNED — needs review] NavigationPipeline composition root.**
+3. **NavigationPipeline composition root.**
    - **Goal:** a thin `vns/pipeline/navigation_pipeline.py::NavigationPipeline`
      that takes a `HighRateTrackerProtocol` + `LowRateRelocalizerProtocol` +
      `FusionEstimatorProtocol` + `LowRateScheduler` and runs the
      predict/correct loop, so `test_flight.py` shrinks to:
      *build the 3 modules → hand to pipeline → adapt events to Atlas.*
    - **Seed:** `vns/pipeline/localization_loop.py` (already the clean loop).
-   - **Step 3a [safe, can land now]:** pure move of the Atlas/base64
-     serialization helpers out of `test_flight.py` into
-     `vns/runtime/event_serialization.py` (`_event_from_output`,
-     `_matcher_debug`, `_mosaic_crop_b64`, `_lightglue_match_viz_b64`, and the
-     small `_points`/`_tuple2`/`_finite_float` helpers). These are pure functions
-     of an output/match dict; moving them does not change behavior. Re-import
-     them into `test_flight.py` to keep its public surface identical.
-   - **Step 3b [risky — review first]:** extract `iter_events`' loop body into
-     `NavigationPipeline.step(frame, state, frame_index)` returning a neutral
-     `PipelineStepResult`, leaving `test_flight.iter_events` to adapt that result
-     into a `TestFlightEvent`. The risk is the many default-OFF seams
-     (high_rate, scheduler, autopilot, datatest external trajectory/frame
-     source) that must stay byte-identical; each needs its own green test pass.
-   - **Why staged:** the 54 DataTest "byte-identical" guarantees and the ~489
-     suite tests pin the current event schema exactly. The move (3a) is safe;
-     the loop extraction (3b) must be done one default-OFF seam at a time with
-     the suite green after each, which is more than one safe session of risk.
+   - **Step 3a [DONE] — pure move of the Atlas/base64 serialization helpers**
+     out of `test_flight.py` into `vns/runtime/event_serialization.py`
+     (`matcher_debug`, `matcher_debug_from_output`, `search_area_bounds`,
+     `mosaic_crop_b64`, `mosaic_crop_bounds`, `lightglue_match_viz_b64`, and the
+     `points`/`tuple2`/`optional_int`/`finite_float` leaves). These are pure
+     functions of an output/match dict; the move changed no behavior.
+     `test_flight.py` re-imports them under their original private names, so its
+     public surface (incl. the `_lightglue_match_viz_b64` symbol that a test
+     imports) is identical. The instance method `_event_from_output` stays (it
+     uses `self`) but now delegates to the moved helpers.
+   - **Step 3b [DONE — standalone seed] — `NavigationPipeline` built and
+     tested.** `vns/pipeline/navigation_pipeline.py` assembles the three
+     protocols + `LowRateScheduler` and runs `step()` = high-rate predict →
+     scheduler-gated low-rate correct → neutral `PipelineStepResult`. It is
+     runtime-agnostic (no Atlas/sim coupling) and covered by 6 unit tests with
+     fake modules (`tests/test_navigation_pipeline.py`), so it can be adopted
+     incrementally. It does **not** yet replace `test_flight.iter_events`.
+   - **Step 3c [PLANNED — needs review] — adopt the pipeline inside
+     `test_flight.iter_events`.** Replace the hand-wired loop body with
+     `pipeline.step(...)` and have `iter_events` adapt `PipelineStepResult` into
+     a `TestFlightEvent`. The risk is the many default-OFF seams (high_rate,
+     scheduler, autopilot, datatest external trajectory/frame source, the
+     procedural `match_frame` path that still produces the per-frame `output`
+     the Atlas event needs) that must stay byte-identical. Each must be migrated
+     one seam at a time with the suite green after each.
+   - **Why 3c is staged:** the 54 DataTest "byte-identical" guarantees and the
+     ~489 suite tests pin the current event schema exactly. Adopting the
+     pipeline requires reconciling the matcher-`output`-driven Atlas event
+     (which the pipeline does not currently carry) with the measurement-driven
+     pipeline result — a non-trivial reconciliation that should be reviewed
+     before starting.
 
 4. **[PLANNED — needs review] Split `TestFlightOptions`.**
    - **Current:** one ~100-field god-config mixing sim + matcher + fusion +
