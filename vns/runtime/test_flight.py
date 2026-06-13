@@ -238,61 +238,70 @@ TestFlightRunResult.__test__ = False
 class TestFlightRunner:
     """Step-by-step VBN runner that does not depend on Atlas or a GUI."""
 
-    def __init__(self, options: TestFlightOptions) -> None:
-        self.options = options
-        # Grouped, per-module view of the flat options. TestFlightOptions stays the
-        # public input (no caller changes yet); the class body reads the grouped
-        # config below. Cached here, but the `run_config` property re-derives from
-        # `self.options` for tests that build a runner via object.__new__ and set
-        # `.options` directly (bypassing __init__).
-        self._run_config = options.to_run_config()
-        if options.cfg_override is not None:
+    def __init__(self, options: "TestFlightOptions | RunConfig") -> None:
+        from vns.runtime.run_config import RunConfig as _RunConfig
+
+        # Accept either the flat public input (TestFlightOptions) or a grouped
+        # RunConfig (the migration target). Normalize to a RunConfig for the class
+        # body, and keep self.options as the flat view for back-compat (tests that
+        # read/assign runner.options, the run_config property fallback).
+        if isinstance(options, _RunConfig):
+            self._run_config = options
+            self.options = TestFlightOptions(**options.to_flat())
+        else:
+            self.options = options
+            self._run_config = options.to_run_config()
+
+        rc = self._run_config
+        sim = rc.sim
+        low = rc.low_rate
+        if rc.datatest.cfg_override is not None:
             # DataTest path: consume a pre-built reference-DB config dict directly.
             self.config_path = "datatest"
-            self.cfg = options.cfg_override
+            self.cfg = rc.datatest.cfg_override
         else:
-            self.config_path = resolve_config_path(options.config)
-            self.cfg = _apply_tile_zoom_override(load_config(self.config_path), options.tile_zoom)
+            self.config_path = resolve_config_path(sim.config)
+            self.cfg = _apply_tile_zoom_override(load_config(self.config_path), sim.tile_zoom)
         self.db = TileDatabase(self.cfg["database"]["path"])
         self.mosaic = self._load_mosaic()
         self.camera = CameraModel(
-            fov_deg=options.fov_deg,
+            fov_deg=sim.fov_deg,
             output_size=224,
-            apply_attitude_warp=not options.no_attitude_warp,
+            apply_attitude_warp=not sim.no_attitude_warp,
         )
         self.sim_options = SimulationOptions(
             use_jsbsim=False,
-            dt=options.dt,
-            record_hz=options.record_hz,
-            duration_s=options.duration_s,
-            alt_ft=options.alt_ft,
-            duration_margin=options.duration_margin,
+            dt=sim.dt,
+            record_hz=sim.record_hz,
+            duration_s=sim.duration_s,
+            alt_ft=sim.alt_ft,
+            duration_margin=sim.duration_margin,
         )
         # DataTest replays an external GT trajectory, so the synthetic route
         # bundle is unused there (skip building it).
         self.sim_bundle = (
-            None if self.run_config.datatest.external_trajectory else self._build_simulation_bundle()
+            None if rc.datatest.external_trajectory else self._build_simulation_bundle()
         )
         self.matcher_bundle = build_matcher_bundle(
             self.cfg,
             self.mosaic,
             self.db,
             MatcherFactoryOptions(
-                template=options.matcher == "template",
-                patch=options.matcher == "patch",
-                lightglue=options.matcher == "lightglue",
-                search_radius_m=options.search_radius_m,
-                min_score=options.min_score,
+                template=low.matcher == "template",
+                patch=low.matcher == "patch",
+                lightglue=low.matcher == "lightglue",
+                search_radius_m=low.search_radius_m,
+                min_score=low.min_score,
                 region_tag=str(self.cfg.get("area_of_interest", {}).get("name", "default")),
                 zoom_tag=int(self.cfg["tiles"]["zoom"]),
-                use_gpu=options.use_gpu,
-                lightglue_verify=options.lightglue_verify,
-                verify_min_inliers=options.verify_min_inliers,
-                verify_min_score=options.verify_min_score,
-                verify_search_radius_m=options.verify_search_radius_m,
-                verify_max_candidates=options.verify_max_candidates,
-                verify_fov_deg=options.fov_deg,
-                match_gsd=options.match_gsd,
+                use_gpu=sim.use_gpu,
+                lightglue_verify=low.lightglue_verify,
+                verify_min_inliers=low.verify_min_inliers,
+                verify_min_score=low.verify_min_score,
+                verify_search_radius_m=low.verify_search_radius_m,
+                verify_max_candidates=low.verify_max_candidates,
+                verify_fov_deg=sim.fov_deg,
+                match_gsd=low.match_gsd,
             ),
         )
         self.gate = self._build_gate()

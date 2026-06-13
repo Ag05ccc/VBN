@@ -49,6 +49,26 @@ matching:
     return config_path
 
 
+def test_test_flight_runner_accepts_run_config(tmp_path):
+    config_path = _runtime_config(tmp_path)
+
+    run_config = TestFlightOptions(
+        config=config_path,
+        matcher="template",
+        duration_s=2.0,
+        record_hz=1.0,
+        mosaic_cache_dir=tmp_path,
+    ).to_run_config()
+
+    runner = TestFlightRunner(run_config)
+    # Grouped config is preserved and the flat back-compat view is reconstructed.
+    assert runner.run_config.low_rate.matcher == "template"
+    assert runner.options.matcher == "template"
+    result = runner.run()
+    assert result.metrics["total_frames"] > 0
+    assert result.metrics["valid_frames"] > 0
+
+
 def test_test_flight_runner_emits_headless_events(tmp_path):
     config_path = _runtime_config(tmp_path)
 
