@@ -7,18 +7,59 @@ then choose the production defaults.
 
 ## Current State
 
-The current codebase does not yet have separate high-frequency and
-low-frequency localizer modules. It has a per-frame localization pipeline that
-selects one matcher backend at a time:
+The three core modules and their measurement contracts **already exist as real,
+swappable abstractions**. The remaining work is *composition* — wiring these
+existing modules into the live runtime — not designing them from scratch.
 
-- `template`
-- `faiss`
-- `patch`
-- `lightglue`
+What exists today (verified against the code):
 
-That structure is useful for early validation, but it does not yet represent
-the intended navigation idea. The target architecture should separate relative
-tracking, absolute relocalization, and state fusion.
+**Protocols (the swap points):**
+
+- `vns/localization/high_rate/base.py` — `HighRateTrackerProtocol`.
+- `vns/localization/low_rate/base.py` — `LowRateRelocalizerProtocol` and
+  `CandidateVerifierProtocol`.
+- `vns/localization/fusion/state_estimator.py` — `FusionEstimatorProtocol`.
+
+**Implementations:**
+
+- High-rate: `VisualFrameTracker` and `LightGlueFrameTracker`
+  (`vns/localization/high_rate/`).
+- Low-rate: `DescriptorFaissRelocalizer` (`vns/localization/low_rate/`), plus
+  `DINOv2FaissRelocalizer`, `DINOv3VladRelocalizer`, and the `LightGlueVerifier`
+  / `PassThroughVerifier` verifiers. Selectable via
+  `vns/localization/low_rate/registry.py` (`build_low_rate_relocalizer`).
+- Fusion: `SimpleFusionEstimator` (`vns/localization/fusion/simple_fusion.py`).
+- Scheduling: `LowRateScheduler` (`vns/localization/scheduler.py`).
+
+**Shared measurement contract:** `vns/localization/fusion/measurements.py`
+(`HighRateMeasurement`, `LowRateMeasurement`, `AbsolutePositionCandidate`,
+`FusedNavigationState`, `LocalizerDebugInfo`).
+
+**A clean composition already exists** in
+`vns/pipeline/localization_loop.py::run_localization_loop` and is exercised by
+`vns/benchmark/controlled.py`.
+
+### The remaining gap (composition, not design)
+
+The **live runtime** does not yet assemble these modules cleanly:
+
+- `vns/runtime/test_flight.py` (`TestFlightRunner.iter_events`) hand-wires the
+  predict/correct loop and also carries Atlas/base64 serialization helpers.
+- The low-rate path still flows through the **procedural string-dispatch** in
+  `vns/pipeline/frame_matcher.py::match_frame`, which selects one matcher at a
+  time:
+
+  - `template`
+  - `faiss`
+  - `patch`
+  - `lightglue`
+
+  Only the `faiss` branch currently drives the clean
+  `DescriptorFaissRelocalizer` class; the others remain procedural.
+
+So the structure below is the *target* the runtime should be refactored toward.
+The work is to **wire the existing modules** into a thin composition root (see
+`docs/MODULE_STATUS.md` for the staged refactor plan), not to invent them.
 
 ## Target Idea
 

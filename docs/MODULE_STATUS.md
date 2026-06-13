@@ -1,0 +1,138 @@
+# VNS Module Status — Living Sign-Off Table
+
+This is the single document to answer the recurring question: **"Is this module
+done? Can we sign it off?"** It is honest: it states what is built, what is
+validated, and what is still blocked, with numbers.
+
+Last updated: 2026-06-13
+Numbers source: `docs/F_SERIES_FINAL_REPORT.md` (DataTest replay on UAV-VisLoc,
+model B3-FT, z16 ortho, stride-1, fusion mode with low_rate every 5 frames).
+
+## Verdict legend
+
+- **done** — built, validated against its done-criteria, no open blocker.
+- **partial** — built and works in a constrained regime, but the done-criteria
+  are not fully met; a named blocker remains.
+- **blocked** — the open blocker is the project's current research frontier;
+  cannot be signed off until it is resolved.
+
+## Summary table
+
+| Module | Done-criteria | Verdict | Blocking finding (with numbers) |
+|--------|---------------|---------|---------------------------------|
+| **low_rate** (absolute relocalizer) | Cross-area retrieval good enough for usable fusion: unseen-part top-1 ≳ 50–60%, false-lock < 5% AND CEP50 < 500 m on **unseen** geography | **blocked** | On **trained** geography it is strong (P03 top-1 ~80%, CEP50 284 m). On **unseen** parts top-1 sits at **~27–34%** (P01/P09) and **no gating combination reached** FL<5% AND CEP50<500 m. The blocker is retrieval quality on unseen geography, not the wiring. |
+| **high_rate** (frame-to-frame tracker) | A relative tracker that produces a `HighRateMeasurement` and coasts fusion between fixes; drift characterized | **partial** | `VisualFrameTracker` + `LightGlueFrameTracker` exist and satisfy `HighRateTrackerProtocol`; a verified North-axis sign bug was fixed (commit 519ae30, drive with `-heading`). Drift-over-time / FPS not yet benchmarked as a standalone module. Wired into runtime via dead-reckon, default OFF. |
+| **fusion** (state estimator) | Owns final state; accepts high-rate predict + low-rate correct; rejects bad fixes; validated end-to-end | **partial → validated on trained geography** | `SimpleFusionEstimator` validated at offline-replay level on P03: **284 m CEP50 / 521 m CEP90 / 1.9% FL** (matcher every 5 frames); **258 m / 0.7% FL** with the margin gate. Cannot be signed off globally because fusion can only be as good as its low-rate input, which is blocked on unseen geography. |
+| **autopilot-egress** (MAVLink GPS_INPUT) | Marshals fused state to `GPS_INPUT` and transmits; **gated on position quality** before it can drive a real autopilot | **partial** | `AutopilotAdapter` + `build_gps_input` exist and send `GPS_INPUT` (#232). Disconnected send is a safe no-op. **No position-quality gate yet** — `_inject_autopilot` sends whenever `estimated_position` exists. Must add a confidence/uncertainty gate before any real injection. |
+| **SITL** (ArduPlane software-in-the-loop) | A reproducible SITL loop that consumes VNS `GPS_INPUT` and closes the loop | **partial / external** | ArduPlane SITL is built (`/home/gz/ardupilot`, tcp:127.0.0.1:5760, pymavlink+MAVProxy). The egress path can target it, but a full closed-loop VNS→SITL test is not yet part of the suite. |
+| **realistic-camera** (real drone photos vs satellite map) | Real camera frame (drone photo) localized against a separate satellite ortho map, not a crop of the same mosaic | **blocked (research)** | DataTest characterizes this as the project's core cross-domain problem: bare DINOv3-VLAD+LightGlue does **not** solve real drone↔satellite (ungated ~2.5 km; gate-around-estimate diverges ~5 km; verify+heading held=1.0). This is the same blocker as low_rate unseen-geography retrieval — not a bug. |
+
+## Which modules can be signed off today
+
+- **Can be signed off as a validated prototype on trained geography:** the
+  `low_rate + fusion` pair, in offline replay, on geography the descriptor model
+  was fine-tuned on (P03: 284 m CEP50 / 1.9% FL, or 258 m / 0.7% with the margin
+  gate). This is a real, reproducible result and a legitimate milestone.
+
+- **Cannot be signed off yet:**
+  - **low_rate as a general module** — unseen-geography retrieval (~27–34%
+    top-1) is below the ~50–60% needed for usable fusion. This is the binding
+    constraint for the whole system.
+  - **fusion as a general module** — it is correct, but it inherits the low_rate
+    blocker on unseen geography; it cannot rescue weak retrieval (P09 evidence:
+    gates lower false-lock but explode held-rate to 73% and drift the median).
+  - **autopilot-egress for real injection** — the transport exists but there is
+    no position-quality gate, so it must not yet drive a live autopilot.
+  - **realistic-camera** — open research; the cross-domain (drone photo vs
+    satellite ortho) gap is unsolved.
+
+## The one number that gates the whole project
+
+**Unseen-geography retrieval top-1 must rise from ~30% to ~50–60%.** Below that,
+fusion cannot carry the system (it carries P03 at ~80% top-1; it cannot carry
+P01/P09 at ~30%). Gating tricks redistribute the error (false-lock ↓, held ↑,
+drift ↑) but do not create signal where retrieval has none. The leverage is now
+**data diversity** (date-mismatched pairs, AerialVL) or **architecture** (a
+fine-zoom LightGlue verify gate), per `docs/F_SERIES_FINAL_REPORT.md` §4.
+
+---
+
+## Architecture composition status (the runtime gap)
+
+The three core modules and their contracts **exist as real abstractions**
+(see `docs/LOCALIZATION_ARCHITECTURE.md` "Current State" for the file list).
+The remaining work is **composition**, not design:
+
+- The clean composition already exists in `vns/pipeline/localization_loop.py`
+  and is exercised by `vns/benchmark/controlled.py`.
+- The **live runtime** (`vns/runtime/test_flight.py`) does not yet assemble the
+  three protocols cleanly. Its `iter_events` hand-wires the loop, and the
+  low-rate path still goes through the procedural string-dispatch in
+  `vns/pipeline/frame_matcher.py::match_frame` (`template`/`faiss`/`patch`/
+  `lightglue`), where only the `faiss` branch uses the clean
+  `DescriptorFaissRelocalizer` class.
+
+### Refactor plan (reviewed before the risky part)
+
+Tasks 1–2 below are **done in this branch**. Tasks 3–4 are **planned, not yet
+executed**, because they touch the runtime god-object and must not be merged
+without human review.
+
+1. **[DONE] Docs** — this file, the FAQ, and the corrected
+   `LOCALIZATION_ARCHITECTURE.md` "Current State".
+
+2. **[DONE] Low-rate registry seam** — `vns/localization/low_rate/registry.py`
+   exposes `build_low_rate_relocalizer(name, ...)` so "swap the low-rate
+   algorithm" = "ask the registry for a `LowRateRelocalizerProtocol`". The
+   `faiss` matcher path already builds `DescriptorFaissRelocalizer`; the registry
+   makes that selection explicit and is the seam the runtime can depend on.
+   Behavior is unchanged (the registry returns the same class the factory
+   already builds).
+
+3. **[PLANNED — needs review] NavigationPipeline composition root.**
+   - **Goal:** a thin `vns/pipeline/navigation_pipeline.py::NavigationPipeline`
+     that takes a `HighRateTrackerProtocol` + `LowRateRelocalizerProtocol` +
+     `FusionEstimatorProtocol` + `LowRateScheduler` and runs the
+     predict/correct loop, so `test_flight.py` shrinks to:
+     *build the 3 modules → hand to pipeline → adapt events to Atlas.*
+   - **Seed:** `vns/pipeline/localization_loop.py` (already the clean loop).
+   - **Step 3a [safe, can land now]:** pure move of the Atlas/base64
+     serialization helpers out of `test_flight.py` into
+     `vns/runtime/event_serialization.py` (`_event_from_output`,
+     `_matcher_debug`, `_mosaic_crop_b64`, `_lightglue_match_viz_b64`, and the
+     small `_points`/`_tuple2`/`_finite_float` helpers). These are pure functions
+     of an output/match dict; moving them does not change behavior. Re-import
+     them into `test_flight.py` to keep its public surface identical.
+   - **Step 3b [risky — review first]:** extract `iter_events`' loop body into
+     `NavigationPipeline.step(frame, state, frame_index)` returning a neutral
+     `PipelineStepResult`, leaving `test_flight.iter_events` to adapt that result
+     into a `TestFlightEvent`. The risk is the many default-OFF seams
+     (high_rate, scheduler, autopilot, datatest external trajectory/frame
+     source) that must stay byte-identical; each needs its own green test pass.
+   - **Why staged:** the 54 DataTest "byte-identical" guarantees and the ~489
+     suite tests pin the current event schema exactly. The move (3a) is safe;
+     the loop extraction (3b) must be done one default-OFF seam at a time with
+     the suite green after each, which is more than one safe session of risk.
+
+4. **[PLANNED — needs review] Split `TestFlightOptions`.**
+   - **Current:** one ~100-field god-config mixing sim + matcher + fusion +
+     scheduler + high_rate + realism + autopilot + datatest-seam flags.
+   - **Target:** per-module dataclasses composed into one `RunConfig`:
+     - `SimConfig` — route, duration, dt, record_hz, alt, fov, attitude warp.
+     - `LowRateConfig` — matcher name, search radius, min_score, top_k,
+       verify flags (the `MatcherFactoryOptions` surface).
+     - `HighRateConfig` — backbone, gsd, enable flag, lightglue/patch variant.
+     - `FusionConfig` — use_fusion, fix_min_margin, fix_uncertainty_m, gates.
+     - `SchedulerConfig` — low_rate_every_n, run_at_start/on_loss, uncertainty
+       trigger.
+     - `AtlasConfig` — viz windows, b64 emission, frame inclusion.
+     - `DataTestSeamConfig` — external_trajectory/external_frame_source/
+       cfg_override (the additive default-OFF seam).
+   - **Migration:** keep `TestFlightOptions` as a thin compatibility shim that
+     builds a `RunConfig` from the flat kwargs, so every existing caller and
+     test keeps working while new code reads the grouped config. Only collapse
+     the shim once all callers are migrated.
+   - **Why plan-only:** `TestFlightOptions` is constructed by Atlas, the CLI,
+     DataTest, and many tests with flat keyword arguments; a field-by-field
+     migration that keeps every caller green is a multi-step task that should be
+     reviewed before starting.
