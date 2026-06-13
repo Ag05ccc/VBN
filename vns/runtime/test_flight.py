@@ -66,6 +66,11 @@ class TestFlightOptions:
     conf_threshold: float = 0.7
     no_attitude_warp: bool = True
     no_gate: bool = True
+    gate_max_speed_ms: float = 80.0
+    gate_min_radius_m: float = 300.0
+    gate_margin: float = 1.5
+    gate_conf_ratio: float = 0.95
+    gate_select: str = "rank"
     tile_aligned: bool = False
     top_k: int | None = None
     # FAISS + LightGlue geometric verification / sub-tile refinement.
@@ -81,6 +86,21 @@ class TestFlightOptions:
     # raw matcher output; ON -> reported estimate is the fused state (A/B).
     use_fusion: bool = False
     fusion_gate_k: float = 3.0
+    # Fix gating (F2 finding: ungated fusion accepts 34-45% false fixes on
+    # unseen geography). Both default OFF -> behavior byte-identical.
+    # fix_min_margin: hold a low-rate fix whose FAISS top2-top1 distance margin
+    # (ambiguity) is below this threshold (margin = d[1]-d[0], bigger = more
+    # confident; ~0.05 accepts the confident quartile on unseen parts).
+    fix_min_margin: float | None = None
+    # fix_uncertainty_m: fallback measurement uncertainty when the matcher
+    # provides none -- REQUIRED for the innovation gate in
+    # SimpleFusionEstimator.correct() to engage on real-data replays (its
+    # sigma is otherwise None and the gate is inert).
+    fix_uncertainty_m: float | None = None
+    # fix_reacquire_after: break the innovation-gate deadlock -- after N
+    # consecutive rejected fixes accept the next one unconditionally (F1c:
+    # the gate alone drove P09 682m -> 1792m by rejecting recovery fixes).
+    fix_reacquire_after: int | None = None
     # Low-rate scheduler (requires use_fusion to coast between fixes). every_n=1
     # reproduces every-frame; >1 runs the expensive relocalizer ~1/N frames and
     # coasts on dead-reckoning in between, plus start/loss/uncertainty triggers.
@@ -285,6 +305,25 @@ class TestFlightRunner:
 
         return factory
 
+    def _high_rate_gsd_m(self) -> float:
+        if self.options.high_rate_gsd_m:
+            return float(self.options.high_rate_gsd_m)
+        fs = self.options.external_frame_source
+        paths = getattr(fs, "paths", None)
+        if paths:
+            try:
+                from PIL import Image
+
+                with Image.open(paths[0]) as img:
+                    width_px = max(1, int(img.size[0]))
+                alt_m = float(self.options.alt_ft) * 0.3048
+                if self.options.external_trajectory:
+                    alt_m = float(getattr(self.options.external_trajectory[0], "alt_m", alt_m))
+                return 2.0 * alt_m * math.tan(math.radians(float(self.options.fov_deg)) / 2.0) / width_px
+            except Exception as exc:  # pragma: no cover - fallback is intentionally conservative.
+                logger.warning("Could not derive high-rate GSD from external frame: %s", exc)
+        return float(self.mosaic.gsd_m)
+
     def _build_autopilot(self) -> Any:
         """M4-send: build (but do NOT connect) the AutopilotAdapter. send() while
         disconnected is a safe no-op, so a per-frame inject hook is cheap even with
@@ -311,9 +350,7 @@ class TestFlightRunner:
         Only built when high_rate is ON; default backend keeps prior behavior."""
         if not self.options.high_rate:
             return None
-        gsd_m = float(self.options.high_rate_gsd_m) if self.options.high_rate_gsd_m else float(
-            self.mosaic.gsd_m
-        )
+        gsd_m = self._high_rate_gsd_m()
 
         if self.options.high_rate_backend == "lightglue":
             return self._build_high_rate_lightglue(gsd_m)
@@ -546,6 +583,23 @@ class TestFlightRunner:
         return self.frame_source if self.options.camera_realism else None
 
     @staticmethod
+    def _fix_margin(event: TestFlightEvent) -> float | None:
+        """FAISS retrieval ambiguity of a low-rate fix: distance gap between the
+        top-2 candidates (d[1]-d[0], distances ascending = lower is better).
+        ``None`` when fewer than 2 candidates carry distances (then the margin
+        gate cannot judge and stays out of the way)."""
+        cands = event.candidates or []
+        dists = []
+        for c in cands[:2]:
+            d = c.get("distance") if isinstance(c, dict) else getattr(c, "distance", None)
+            if d is None:
+                return None
+            dists.append(float(d))
+        if len(dists) < 2:
+            return None
+        return dists[1] - dists[0]
+
+    @staticmethod
     def _as_nav_state(state: Any) -> Any:
         from vns.communication.messages import NavigationState
 
@@ -654,7 +708,8 @@ class TestFlightRunner:
         from vns.localization.fusion.simple_fusion import SimpleFusionEstimator
 
         return SimpleFusionEstimator(
-            FusedNavigationState(
+            reacquire_after=self.options.fix_reacquire_after,
+            initial_state=FusedNavigationState(
                 timestamp_s=float(first_state.t_sec),
                 lat=float(first_state.lat),
                 lon=float(first_state.lon),
@@ -682,17 +737,34 @@ class TestFlightRunner:
         self._dead_reckon(fusion, state, prev_state)
 
         # Low-rate: the verified fix (accepted) or a held measurement.
-        if event.estimated_position is not None:
+        margin = self._fix_margin(event)
+        if (
+            event.estimated_position is not None
+            and self.options.fix_min_margin is not None
+            and margin is not None
+            and margin < self.options.fix_min_margin
+        ):
+            # Margin gate: the top-2 retrieval candidates are too close -- an
+            # ambiguous fix is worse than coasting (F2: 34-45% false-locks).
+            low_rate = LowRateMeasurement(
+                timestamp_s=float(state.t_sec), status="held_low_margin"
+            )
+        elif event.estimated_position is not None:
+            uncertainty = (
+                event.uncertainty_m
+                if event.uncertainty_m
+                else self.options.fix_uncertainty_m
+            )
             candidate = AbsolutePositionCandidate(
                 lat=float(event.estimated_position.lat),
                 lon=float(event.estimated_position.lon),
-                uncertainty_m=event.uncertainty_m,
+                uncertainty_m=uncertainty,
                 confidence=1.0,
             )
             low_rate = LowRateMeasurement(
                 timestamp_s=float(state.t_sec),
                 candidates=(candidate,),
-                uncertainty_m=event.uncertainty_m,
+                uncertainty_m=uncertainty,
                 status="accepted",
             )
         else:
@@ -845,9 +917,19 @@ class TestFlightRunner:
 
         from vns.matching.spatial_gate import SpatialGate
 
-        gate = SpatialGate(max_speed_ms=80.0, margin=1.5,
-                           conf_threshold=self.options.conf_threshold, conf_ratio=0.95)
-        gate.init(self.sim_bundle.waypoints[0][0], self.sim_bundle.waypoints[0][1], t_sec=0.0)
+        gate = SpatialGate(
+            max_speed_ms=self.options.gate_max_speed_ms,
+            margin=self.options.gate_margin,
+            min_gate_radius_m=self.options.gate_min_radius_m,
+            conf_threshold=self.options.conf_threshold,
+            conf_ratio=self.options.gate_conf_ratio,
+            select=self.options.gate_select,
+        )
+        if self.options.external_trajectory:
+            first = self.options.external_trajectory[0]
+            gate.init(float(first.lat), float(first.lon), t_sec=float(getattr(first, "t_sec", 0.0)))
+        else:
+            gate.init(self.sim_bundle.waypoints[0][0], self.sim_bundle.waypoints[0][1], t_sec=0.0)
         return gate
 
     def _event_from_output(
@@ -1053,13 +1135,18 @@ def _matcher_debug(match: dict[str, Any] | None) -> dict[str, Any] | None:
 def _matcher_debug_from_output(debug: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(debug, dict):
         return None
-    return {
+    out = {
         "type": debug.get("type", "lightglue"),
         "search_radius_m": _finite_float(debug.get("search_radius_m")),
         "search_center_lat": _finite_float(debug.get("search_center_lat")),
         "search_center_lon": _finite_float(debug.get("search_center_lon")),
         "elapsed_since_last_good_s": _finite_float(debug.get("elapsed_since_last_good_s")),
     }
+    if "retrieval" in debug:
+        out["retrieval"] = debug["retrieval"]
+    if "query_preprocess" in debug:
+        out["query_preprocess"] = debug["query_preprocess"]
+    return out
 
 
 def _search_area_bounds(debug: dict[str, Any]) -> dict[str, Any] | None:

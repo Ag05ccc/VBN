@@ -398,9 +398,20 @@ class RealImageFrameSource:
     A thin sibling of :class:`ExternalFrameSource`: instead of discovering files
     in a directory, it is handed an explicit, ordered list of image paths (one
     per ground-truthed pose, in the SAME order the matching ``RecordedPoseSource``
-    yields poses). The *i*-th call to :meth:`get_frame` returns the *i*-th real
-    capture. This is the natural contract for a dataset sequence: the GT poses
-    and the captured frames are paired 1:1 and replayed in lockstep.
+    yields poses).
+
+    Two keying modes:
+
+    * ``timestamps`` given (one ``t_sec`` per path, the SAME values the paired
+      ``NavigationState`` trajectory carries): :meth:`get_frame` returns the
+      frame whose timestamp is nearest ``pose.t_sec`` -- IDEMPOTENT per pose,
+      independent of how many times or in what order consumers call it. This is
+      REQUIRED for fusion/high_rate replays, where the matcher and the coast
+      tracker both pull frames and the number of pulls per step varies (a
+      self-advancing cursor desynchronises the stream by one step per fix --
+      the F1 frame/pose sync bug).
+    * no ``timestamps`` (legacy): the *i*-th call returns the *i*-th capture,
+      valid ONLY when exactly one consumer pulls exactly once per pose.
 
     It satisfies the :class:`FrameSource` Protocol (``get_frame(pose) -> Image |
     None``) so it drops straight into ``match_frame(..., frame_source=...)`` and
@@ -419,10 +430,26 @@ class RealImageFrameSource:
                   are already realistic, so this is rarely used.
     """
 
-    def __init__(self, image_paths: Sequence[str | Path], synthesis=None) -> None:
+    def __init__(
+        self,
+        image_paths: Sequence[str | Path],
+        synthesis=None,
+        timestamps: Sequence[float] | None = None,
+    ) -> None:
         self._paths = [Path(p) for p in image_paths]
         self.synthesis = synthesis
         self._cursor = 0
+        if timestamps is None:
+            self._timestamps: list[float] | None = None
+        else:
+            if len(timestamps) != len(self._paths):
+                raise ValueError(
+                    f"timestamps ({len(timestamps)}) and image_paths ({len(self._paths)}) "
+                    "must pair 1:1"
+                )
+            order = sorted(range(len(self._paths)), key=lambda i: float(timestamps[i]))
+            self._paths = [self._paths[i] for i in order]
+            self._timestamps = [float(timestamps[i]) for i in order]
 
     def __len__(self) -> int:
         return len(self._paths)
@@ -436,11 +463,8 @@ class RealImageFrameSource:
         return list(self._paths)
 
     def get_frame(self, pose: NavigationState) -> Image.Image | None:
-        if self._cursor >= len(self._paths):
-            return None
-        path = self._paths[self._cursor]
-        self._cursor += 1
-        if not path.exists():
+        path = self._path_for(pose)
+        if path is None or not path.exists():
             return None
         try:
             img = Image.open(path).convert("RGB")
@@ -452,3 +476,20 @@ class RealImageFrameSource:
             if out is not None:
                 return out
         return img
+
+    def _path_for(self, pose: NavigationState) -> Path | None:
+        t = getattr(pose, "t_sec", None)
+        if self._timestamps is not None and t is not None:
+            ts = self._timestamps
+            pos = bisect.bisect_left(ts, float(t))
+            candidates = [i for i in (pos, pos - 1) if 0 <= i < len(ts)]
+            if not candidates:
+                return None
+            best = min(candidates, key=lambda i: abs(ts[i] - float(t)))
+            return self._paths[best]
+        # legacy lockstep cursor (single consumer, one pull per pose)
+        if self._cursor >= len(self._paths):
+            return None
+        path = self._paths[self._cursor]
+        self._cursor += 1
+        return path

@@ -1,8 +1,10 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from vns.benchmark.fixtures import build_golden_tile_dataset
 from vns.runtime.test_flight import (
@@ -118,6 +120,52 @@ def test_test_flight_top_k_option_overrides_config():
     runner.cfg = {"matching": {"top_k": 10}}
 
     assert runner._top_k() == 3
+
+
+def test_spatial_gate_seeds_from_external_trajectory():
+    runner = object.__new__(TestFlightRunner)
+    runner.options = TestFlightOptions(
+        no_gate=False,
+        external_trajectory=(
+            SimpleNamespace(lat=32.15, lon=119.92, t_sec=12.5),
+        ),
+        gate_max_speed_ms=42.0,
+        gate_min_radius_m=321.0,
+        gate_margin=1.25,
+        conf_threshold=0.61,
+        gate_conf_ratio=0.88,
+        gate_select="nearest",
+    )
+    runner.matcher_bundle = SimpleNamespace(mode="faiss")
+    runner.sim_bundle = None
+
+    gate = runner._build_gate()
+
+    assert gate is not None
+    assert gate.position == (32.15, 119.92)
+    assert gate.max_speed_ms == 42.0
+    assert gate.min_gate_radius_m == 321.0
+    assert gate.margin == 1.25
+    assert gate.conf_threshold == 0.61
+    assert gate.conf_ratio == 0.88
+    assert gate.select == "nearest"
+
+
+def test_high_rate_gsd_uses_external_frame_scale(tmp_path):
+    img_path = tmp_path / "frame.jpg"
+    Image.new("RGB", (400, 200), color=(10, 20, 30)).save(img_path)
+
+    runner = object.__new__(TestFlightRunner)
+    runner.options = TestFlightOptions(
+        external_trajectory=(
+            SimpleNamespace(lat=32.15, lon=119.92, t_sec=0.0, alt_m=100.0),
+        ),
+        external_frame_source=SimpleNamespace(paths=[img_path]),
+        fov_deg=60.0,
+    )
+    runner.mosaic = SimpleNamespace(gsd_m=4.0)
+
+    assert runner._high_rate_gsd_m() == pytest.approx(2.0 * 100.0 * np.tan(np.deg2rad(30.0)) / 400)
 
 
 def test_test_flight_result_writes_json_and_jsonl(tmp_path):

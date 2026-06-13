@@ -40,12 +40,16 @@ class SpatialGate:
         min_gate_radius_m: float = 150.0,
         conf_threshold: float = 1.2,
         conf_ratio: float = 0.95,
+        select: str = "rank",
     ) -> None:
         self.max_speed_ms = max_speed_ms
         self.margin = margin
         self.min_gate_radius_m = min_gate_radius_m
         self.conf_threshold = conf_threshold
         self.conf_ratio = conf_ratio
+        if select not in {"rank", "nearest"}:
+            raise ValueError("select must be 'rank' or 'nearest'")
+        self.select = select
 
         # State
         self._lat: float | None = None
@@ -169,7 +173,11 @@ class SpatialGate:
             return None, [], "held_spatial"
 
         # ── Accept best match that passed both gates ──────────────────
-        best = spatial_passed[0]
+        best = (
+            min(spatial_passed, key=lambda m: m["gate_dist_m"])
+            if self.select == "nearest"
+            else spatial_passed[0]
+        )
         self._lat = best["lat_center"]
         self._lon = best["lon_center"]
         self._t = t_sec

@@ -23,8 +23,20 @@ class SimpleFusionEstimator:
 
     name = "simple_fusion"
 
-    def __init__(self, initial_state: FusedNavigationState | None = None) -> None:
+    def __init__(
+        self,
+        initial_state: FusedNavigationState | None = None,
+        *,
+        reacquire_after: int | None = None,
+    ) -> None:
         self._state = initial_state or FusedNavigationState(timestamp_s=0.0)
+        # Innovation-gate reacquisition: after N CONSECUTIVE rejected fixes,
+        # accept the next one unconditionally. Without this the gate deadlocks
+        # once the coasted estimate drifts >k*sigma from truth -- every good
+        # fix then looks like an outlier forever (F1c: P09 motion-only went
+        # 682m -> 1792m exactly this way). None = off (pre-F1c behavior).
+        self.reacquire_after = reacquire_after
+        self._consecutive_rejects = 0
 
     @property
     def state(self) -> FusedNavigationState:
@@ -32,6 +44,7 @@ class SimpleFusionEstimator:
 
     def reset(self, state: FusedNavigationState | None = None) -> None:
         self._state = state or FusedNavigationState(timestamp_s=0.0)
+        self._consecutive_rejects = 0
 
     def predict(self, measurement: HighRateMeasurement) -> FusedNavigationState:
         if not measurement.accepted or not self._state.has_position:
@@ -92,13 +105,20 @@ class SimpleFusionEstimator:
             and uncertainty > 0
         ):
             innovation_m = haversine_m(self._state.lat, self._state.lon, candidate.lat, candidate.lon)
-            if innovation_m > gate_k * uncertainty:
+            reacquiring = (
+                self.reacquire_after is not None
+                and self._consecutive_rejects >= self.reacquire_after
+            )
+            if innovation_m > gate_k * uncertainty and not reacquiring:
+                self._consecutive_rejects += 1
                 self._state = replace(
                     self._state,
                     timestamp_s=measurement.timestamp_s,
                     status="rejected_outlier",
                 )
                 return self._state
+
+        self._consecutive_rejects = 0
 
         self._state = replace(
             self._state,
