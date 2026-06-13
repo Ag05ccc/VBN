@@ -523,19 +523,25 @@ class TestFlightRunner:
         # pre-computed measurements to pipeline.step_with_measurements. The
         # fusion-OFF default path never builds a pipeline, so it stays byte-identical
         # to the frozen golden oracle.
-        self._pipeline = self._make_pipeline(fusion) if fusion is not None else None
+        # Scheduler needs fusion to coast between fixes; without it, run every frame.
+        # The pipeline owns the scheduler instance (composition root); iter_events
+        # reads it back so the schedule decision flows through the same object.
+        scheduler = (
+            self._make_scheduler()
+            if (fusion is not None and self.run_config.scheduler.low_rate_every_n > 1)
+            else None
+        )
+        self._pipeline = (
+            self._make_pipeline(fusion, scheduler) if fusion is not None else None
+        )
+        if self._pipeline is not None:
+            scheduler = self._pipeline.scheduler if scheduler is not None else None
         # M2: seed the high-rate tracker once fusion exists. See
         # _dead_reckon_high_rate for why the tracker is driven with the NEGATED
         # heading (CameraModel.render rotates the crop by -heading, so the
         # image->NED rotation must undo it with -heading).
         if self.high_rate is not None and fusion is not None:
             self.high_rate.reset(replace(fusion.state, heading_deg=self._tracker_heading(fusion.state.heading_deg)))
-        # Scheduler needs fusion to coast between fixes; without it, run every frame.
-        scheduler = (
-            self._make_scheduler()
-            if (fusion is not None and self.run_config.scheduler.low_rate_every_n > 1)
-            else None
-        )
         last_status: str | None = None
 
         for i, state in enumerate(trajectory):
@@ -808,17 +814,20 @@ class TestFlightRunner:
             schedule_reason=reason,
         )
 
-    def _make_pipeline(self, fusion: Any) -> Any:
+    def _make_pipeline(self, fusion: Any, scheduler: Any = None) -> Any:
         """Build the NavigationPipeline that owns the fusion state machine.
 
         Driven via ``step_with_measurements`` (the runtime computes the
         measurements itself so it can also produce the Atlas debug payload), so the
         high-rate/low-rate modules are NOT injected here — the pipeline only needs
-        the fusion estimator and the innovation-gate strictness."""
+        the fusion estimator, the innovation-gate strictness, and (when coasting)
+        the low-rate scheduler instance, which it then owns as the composition root."""
         from vns.pipeline.navigation_pipeline import NavigationPipeline
 
         return NavigationPipeline(
-            fusion=fusion, gate_k=self.run_config.fusion.fusion_gate_k
+            fusion=fusion,
+            scheduler=scheduler,
+            gate_k=self.run_config.fusion.fusion_gate_k,
         )
 
     def _make_fusion(self, first_state: Any) -> Any:
