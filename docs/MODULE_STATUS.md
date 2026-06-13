@@ -57,6 +57,127 @@ fine-zoom LightGlue verify gate), per `docs/F_SERIES_FINAL_REPORT.md` §4.
 
 ---
 
+## Fine-zoom LightGlue verify gate (architecture lever — BUILT, default-OFF, AWAITING GPU VALIDATION)
+
+**Status: wiring built and unit-tested; not yet GPU-benchmarked.** This is the
+"architecture" lever named above. It is an **additive, default-OFF** option, so
+the whole suite stays byte-identical (525 passed / 1 skipped / 1 xfailed) with it
+off.
+
+**The problem it targets.** On real drone↔satellite, the LightGlue verify layer
+currently REJECTS ~100% of frames (`held=1.0`). Cross-domain SuperPoint+LightGlue
+finds too few inliers between the real drone photo and the COARSE rendered
+reference crop (z15/z16, ~4 m/px — detail-starved), so every candidate looks weak
+and is held. The verify gate cannot do its job (accept good fixes, reject the
+~70–90% false-locks) when it has no texture to match against.
+
+**The fix (the "GSD-band split").** Keep RETRIEVING candidates at the
+footprint-matched coarse zoom (the FAISS index is unchanged), but VERIFY each top
+candidate by rendering it from a FINER reference so LightGlue has enough texture
+to confirm/reject it and sub-tile refine the position. The finer reference is the
+dataset's own full-res ortho re-tiled at a finer zoom (default `zoom + 2`,
+~4× finer GSD).
+
+**What is built.**
+- `DataTestConfig.verify_fine_zoom: bool = False` and
+  `verify_reference_zoom: int | None = None` (None → `zoom + 2`).
+- `reference_db.build_verify_mosaic()` re-tiles the full-res ortho at the finer
+  zoom into a SEPARATE tile dir/DB (`verify_tiles_z<N>/`,
+  `verify_tile_db_z<N>.sqlite`) and stitches a finer `TileMosaic`. The FAISS
+  index is NOT rebuilt — only the verify render gets the finer texture.
+- The finer mosaic flows config → `ReferenceDB.verify_mosaic` →
+  (low-rate path) `build_matcher_bundle(..., verify_mosaic=...)` directly, and
+  (full pipeline path) through the additive `DataTestSeamConfig.verify_mosaic` →
+  `TestFlightRunner` → `build_matcher_bundle`. `MatcherFactoryOptions.verify_fine_zoom`
+  selects it; the `LightGlueVerifier`'s `LightGlueMatcher` is then built against
+  the finer mosaic instead of the coarse one.
+- Unit tests: `tests/test_verify_fine_zoom.py` (13 tests) — flag plumbing, the
+  verifier renders from the finer mosaic when on, default-OFF/fallback uses the
+  coarse mosaic, the finer mosaic is tiled at the right zoom/bounds and is finer
+  GSD, and the off / atlas_esri / non-finer / no-ortho cases return `None`.
+
+**`atlas_esri` limitation (documented).** `atlas_esri` ships only the coarse
+tiles Atlas downloaded; there is no native full-res ortho to re-tile finer, so
+`build_verify_mosaic` returns `None` and the verifier falls back to the coarse
+mosaic (a logged no-op). To get fine-zoom verify on `atlas_esri`, the finer zoom
+tiles (e.g. z18) must be DOWNLOADED first (extend `download_tiles` to fetch the
+finer level into a separate DB, then build the finer mosaic from it). For now,
+validate against `dataset_ortho` (full-res available), then decide if the
+`atlas_esri` z18 download is worth it.
+
+### Benchmark protocol to validate it (run on GPU)
+
+Validate against `dataset_ortho` first (full-res ortho is on disk). The verify
+gate's accept/reject is most directly observed **per-frame**, so run the protocol
+in BOTH paths:
+
+- **CLI / low-rate path** (`python -m vns.datatest`, runs the matcher every frame
+  via `run_datatest`) — the cleanest per-frame held/accept signal.
+- **Full-pipeline path** (`run_datatest_pipeline(cfg, mode="fusion")`) — the
+  path the `held_rate ≈ 1.0` pathology was measured in.
+
+A/B (flip ONE knob):
+
+1. **Baseline (verify gate ON, coarse-only — today's behavior):**
+   `lightglue_verify=True, verify_fine_zoom=False`. Confirm the known pathology:
+   `held_rate ≈ 1.0` (the gate rejects ~everything).
+2. **Treatment (fine-zoom verify ON):** the SAME run with
+   `verify_fine_zoom=True` (optionally set `verify_reference_zoom`; default is
+   `zoom + 2`). The first run re-tiles the ortho at the finer zoom (slow once,
+   then cached under `work_dir/verify_tiles_z<N>/`).
+3. Run BOTH on a **trained** part (P03) and an **unseen** part (P01):
+   - On **P03**: held should drop below 1.0 and accepted fixes should hold a
+     sane CEP (≈ the trained-geography CEP50, ~284 m) — i.e. the gate now passes
+     true fixes instead of rejecting all.
+   - On **P01 (unseen)**: the metric of merit is **false-lock rate falls while
+     CEP holds** — the gate should now reject the cross-domain false-locks it
+     previously could not distinguish (it held everything), without throwing away
+     the few true fixes.
+4. **Then** (optional) `atlas_esri`: this needs the finer-zoom tiles DOWNLOADED
+   first (z18) — see the limitation above; until then it is a coarse-mosaic no-op.
+
+CLI invocation (the flags below are real on `python -m vns.datatest`; flip
+`--verify-fine-zoom` between the two runs, everything else identical):
+
+```bash
+# Baseline: verify ON, coarse-only.
+cd /home/gz/VBN && PYTHONPATH=/home/gz/VBN .venv/bin/python -m vns.datatest \
+  --dataset uav_visloc --root data/datasets/uav_visloc/extracted \
+  --seq 01 --zoom 16 --matcher faiss --no-gate \
+  --lightglue-verify -v
+
+# Treatment: same run + fine-zoom verify (re-tiles the ortho at zoom+2 once).
+cd /home/gz/VBN && PYTHONPATH=/home/gz/VBN .venv/bin/python -m vns.datatest \
+  --dataset uav_visloc --root data/datasets/uav_visloc/extracted \
+  --seq 01 --zoom 16 --matcher faiss --no-gate \
+  --lightglue-verify --verify-fine-zoom -v
+```
+
+For the **fusion** path (where `held=1.0` was measured), drive it in Python with
+the same one-knob flip:
+
+```python
+from vns.datatest.config import DataTestConfig
+from vns.datatest.runner import run_datatest_pipeline
+
+cfg = DataTestConfig(
+    dataset="uav_visloc", dataset_root="data/datasets/uav_visloc/extracted",
+    sequence_id="01", zoom=16, matcher="faiss",
+    lightglue_verify=True,
+    verify_fine_zoom=True,            # flip to False for the baseline run
+    verify_reference_zoom=None,       # None -> zoom + 2
+)
+res = run_datatest_pipeline(cfg, mode="fusion")
+print(res.held_rate, res.cep50_m, res.cep90_m)
+```
+
+Read `held_rate`, `cep50_m`, and the false-lock count from `res` /
+`datatest_summary.json` / the diagnostics block, and compare ON vs OFF on the
+SAME part. **The win condition: `held` drops below 1.0 AND, on the unseen part,
+false-lock falls while CEP holds.**
+
+---
+
 ## Architecture composition status (the runtime gap)
 
 The three core modules and their contracts **exist as real abstractions**

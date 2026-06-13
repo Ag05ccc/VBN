@@ -53,6 +53,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.set_defaults(use_gate=True)
 
     p.add_argument("--lightglue-verify", action="store_true", help="Enable FAISS+LightGlue sub-tile refine.")
+    p.add_argument("--verify-fine-zoom", action="store_true",
+                   help="Verify each candidate against a FINER reference (dataset ortho re-tiled at "
+                        "--verify-reference-zoom, default zoom+2) so LightGlue has enough texture. "
+                        "Requires --lightglue-verify and reference_source=dataset_ortho.")
+    p.add_argument("--verify-reference-zoom", type=int, default=None,
+                   help="Finer zoom for --verify-fine-zoom (default: --zoom + 2).")
     p.add_argument("--match-gsd", action="store_true", help="Resample crops to camera GSD before LightGlue.")
     p.add_argument("--fov", type=float, default=60.0)
     p.add_argument("--alt", type=float, default=466.0, help="Fallback altitude (m) when frame has none.")
@@ -92,6 +98,8 @@ def main(argv: list[str] | None = None) -> int:
         top_k=args.top_k,
         max_cep90_m=args.max_cep90_m,
         lightglue_verify=args.lightglue_verify,
+        verify_fine_zoom=args.verify_fine_zoom,
+        verify_reference_zoom=args.verify_reference_zoom,
         match_gsd=args.match_gsd,
         use_gate=args.use_gate,
         gate_conf_threshold=args.gate_conf_threshold,
