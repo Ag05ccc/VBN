@@ -50,6 +50,23 @@ def test_atlas_viewer_exposes_test_flight_controls(tmp_path):
     assert "matched camera footprint" in html
 
 
+def test_datatest_viewer_exposes_low_rate_and_fusion_controls():
+    html = tile_viewer.make_datatest_html()
+
+    assert "Low-Rate Params" in html
+    assert "r-search-radius" in html
+    assert "r-max-search-radius" in html
+    assert "r-topk" in html
+    assert "r-lg-viz" in html
+    assert "r-verify" in html
+    assert "Fusion Params" in html
+    assert "r-low-rate-n" in html
+    assert "r-fusion-gate-k" in html
+    assert "r-low-rate-uncert" in html
+    assert "r-low-rate-on-loss" in html
+    assert "include_match_debug" in html
+
+
 def test_atlas_backend_monitor_page_and_status_are_available(tmp_path, monkeypatch):
     db = TileDatabase(tmp_path / "tiles.sqlite")
     monkeypatch.setattr(tile_viewer, "DB_PATH", db.db_path)

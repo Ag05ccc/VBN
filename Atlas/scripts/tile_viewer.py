@@ -23,7 +23,7 @@ import webbrowser
 from collections import deque
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 ATLAS_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = ATLAS_ROOT.parent
@@ -3662,6 +3662,9 @@ setTimeout(function() { map.invalidateSize(); drawScheduleStrip(); drawErrorCurv
 # ---------------------------------------------------------------------------
 DATATEST_DIR = REPO_ROOT / "data" / "datatest"
 _datatest_cache: dict[str, dict] = {}
+# Parsed replay payloads run to 100s of MB (b64 debug images per frame); keep
+# only the most recent few in RAM so the server's RSS stays bounded.
+_DATATEST_CACHE_MAX = 2
 
 
 def _datatest_run_dir(run: str) -> Path | None:
@@ -3670,6 +3673,14 @@ def _datatest_run_dir(run: str) -> Path | None:
         return None
     d = DATATEST_DIR / run
     return d if (d / "datatest_replay.json").exists() else None
+
+
+def _datatest_artifact_dir(name: str | None) -> Path | None:
+    """Resolve a DataTest artifact/cache directory by name."""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    d = DATATEST_DIR / name
+    return d if d.exists() else None
 
 
 def _datatest_payload(run: str) -> dict | None:
@@ -3689,8 +3700,41 @@ def _datatest_payload(run: str) -> dict | None:
         except (OSError, json.JSONDecodeError):
             return None
         payload["_mtime"] = mtime
+        _datatest_cache.pop(key, None)
+        while len(_datatest_cache) >= _DATATEST_CACHE_MAX:
+            _datatest_cache.pop(next(iter(_datatest_cache)))
         _datatest_cache[key] = payload
     return _datatest_cache[key]
+
+
+def _datatest_run_summary(jp: Path) -> dict | None:
+    """Cheap per-run header WITHOUT json.loads-ing the whole replay file.
+
+    Prefers the small ``datatest_summary.json`` sidecar (written by newer runs).
+    Falls back to parsing only the scalar header that precedes the ``"points"``
+    key in the replay JSON (dict insertion order is stable), reading 32 KB max.
+    Full parses of every replay (2+ GB across runs) used to stall the entire
+    server -- json.loads holds the GIL -- on every page load / run completion.
+    """
+    side = jp.parent / "datatest_summary.json"
+    try:
+        if side.exists():
+            return json.loads(side.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        pass
+    try:
+        with jp.open("rb") as f:
+            head = f.read(32768).decode("utf-8", "ignore")
+    except OSError:
+        return None
+    cut = head.find('"points"')
+    if cut == -1:
+        return None
+    frag = head[:cut].rstrip().rstrip(",")
+    try:
+        return json.loads(frag + "}")
+    except json.JSONDecodeError:
+        return None
 
 
 def datatest_runs_response() -> dict:
@@ -3698,14 +3742,15 @@ def datatest_runs_response() -> dict:
     runs: list[dict] = []
     if DATATEST_DIR.exists():
         for jp in sorted(DATATEST_DIR.glob("*/datatest_replay.json")):
-            try:
-                d = json.loads(jp.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            d = _datatest_run_summary(jp)
+            if d is None:
                 continue
             runs.append({
                 "run": d.get("run", jp.parent.name),
                 "dataset": d.get("dataset"),
                 "sequence_id": d.get("sequence_id"),
+                "mode": d.get("mode"),
+                "matcher": d.get("matcher"),
                 "zoom": d.get("zoom"),
                 "gated": d.get("gated"),
                 "lightglue_verify": d.get("lightglue_verify"),
@@ -3719,15 +3764,42 @@ def datatest_runs_response() -> dict:
 
 
 def datatest_replay_response(run: str) -> tuple[dict, int]:
-    """Return a run's per-frame replay data (image paths stripped; fetched lazily)."""
+    """Return a run's per-frame replay data, COMPACTED for the browser.
+
+    Image paths are stripped (fetched lazily via /datatest/frame) and so are
+    the embedded base64 debug images inside each point's event -- shipping
+    those made a single replay response run to 100s of MB and froze the tab.
+    The match-viz panel fetches the full event on demand via
+    /api/datatest/replay_event.
+    """
     payload = _datatest_payload(run)
     if payload is None:
         return {"error": "DataTest run not found."}, 404
     out = {k: v for k, v in payload.items() if k not in ("_mtime", "points")}
     out["points"] = [
-        {k: v for k, v in p.items() if k != "image"} for p in payload.get("points", [])
+        {
+            k: (_compact_event(v) if k == "event" else v)
+            for k, v in p.items()
+            if k != "image"
+        }
+        for p in payload.get("points", [])
     ]
     return out, 200
+
+
+def datatest_replay_event_response(run: str, i: int) -> tuple[dict, int]:
+    """Full (b64-laden) event payload for ONE frame, fetched on demand.
+
+    The replay list response strips heavy debug images; the match-viz /
+    mosaic-crop panels lazily load the selected frame through this instead.
+    """
+    payload = _datatest_payload(run)
+    if payload is None:
+        return {"error": "DataTest run not found."}, 404
+    pts = payload.get("points", [])
+    if i < 0 or i >= len(pts):
+        return {"error": f"frame {i} out of range"}, 404
+    return {"i": i, "event": pts[i].get("event") or {}}, 200
 
 
 def datatest_frame_path(run: str, i: int) -> Path | None:
@@ -3748,7 +3820,10 @@ def datatest_frame_path(run: str, i: int) -> Path | None:
 
 
 def datatest_tile_path(run: str, z: int, x: int, y: int) -> Path | None:
-    d = _datatest_run_dir(run)
+    payload = _datatest_payload(run)
+    if payload is None:
+        return None
+    d = _datatest_artifact_dir(payload.get("reference_run") or run)
     if d is None:
         return None
     p = d / "tiles" / str(z) / str(x) / f"{y}.png"
@@ -3764,10 +3839,41 @@ class DataTestRunSession:
         self.lock = threading.Lock()
         self._state: dict = {"status": "idle", "message": "", "run": None}
         self.thread: threading.Thread | None = None
+        self.stop_requested = False
+        self.pause_requested = False
+        self.resume_event = threading.Event()
+        self.resume_event.set()
+        self.events: list[dict] = []
+        self.latest_event: dict | None = None
+        self.metrics: dict = {}
+        self.run_name: str | None = None
+        self.config: dict = {}
 
     def state(self) -> dict:
         with self.lock:
-            return dict(self._state)
+            return {
+                **self._state,
+                "paused": bool(self.pause_requested),
+                "stop_requested": bool(self.stop_requested),
+            }
+
+    def live(self, since: int = 0) -> dict:
+        with self.lock:
+            since = max(0, min(int(since), len(self.events)))
+            new_events = self.events[since:]
+            return {
+                **self._state,
+                "paused": bool(self.pause_requested),
+                "stop_requested": bool(self.stop_requested),
+                "run": self.run_name or self._state.get("run"),
+                "config": dict(self.config),
+                "events": new_events,
+                "next": len(self.events),
+                # Full (b64) event ONLY when something new arrived: re-sending a
+                # multi-MB latest_event on every idle 700 ms poll froze the tab.
+                "latest_event": self.latest_event if new_events else None,
+                "metrics": dict(self.metrics),
+            }
 
     def _set(self, status: str, message: str, run: str | None = None) -> None:
         with self.lock:
@@ -3775,12 +3881,105 @@ class DataTestRunSession:
 
     def start(self, payload: dict) -> tuple[dict, int]:
         with self.lock:
-            if self._state["status"] == "running":
+            if self._state["status"] in {"running", "stopping"}:
                 return {"error": "a DataTest run is already in progress"}, 409
+            self.stop_requested = False
+            self.pause_requested = False
+            self.resume_event.set()
+            self.events = []
+            self.latest_event = None
+            self.metrics = {}
+            self.run_name = None
+            self.config = {}
             self._state = {"status": "running", "message": "starting…", "run": None}
         self.thread = threading.Thread(target=self._run, args=(dict(payload),), daemon=True)
         self.thread.start()
         return {"status": "running"}, 200
+
+    def pause(self) -> tuple[dict, int]:
+        with self.lock:
+            if self._state["status"] != "running":
+                return {"error": "no DataTest run is running"}, 409
+            self.pause_requested = True
+            self.resume_event.clear()
+            self._state = {
+                **self._state,
+                "message": "pause requested; pausing at next frame/checkpoint…",
+            }
+        return {"status": "running", "paused": True, "message": "pause requested"}, 200
+
+    def resume(self) -> tuple[dict, int]:
+        with self.lock:
+            if self._state["status"] != "running":
+                return {"error": "no DataTest run is running"}, 409
+            if not self.pause_requested:
+                return {"error": "DataTest run is not paused"}, 409
+            self.pause_requested = False
+            self.resume_event.set()
+            self._state = {**self._state, "message": "resumed"}
+        return {"status": "running", "paused": False, "message": "resumed"}, 200
+
+    def stop(self) -> tuple[dict, int]:
+        with self.lock:
+            if self._state["status"] == "stopping":
+                return {
+                    **self._state,
+                    "paused": False,
+                    "stop_requested": True,
+                }, 200
+            if self._state["status"] != "running":
+                return {"error": "no DataTest run is running"}, 409
+            self.stop_requested = True
+            self.pause_requested = False
+            self.resume_event.set()
+            self._state = {
+                **self._state,
+                "status": "stopping",
+                "message": "stop requested; stopping at next frame/checkpoint…",
+            }
+        return {"status": "stopping", "paused": False, "stop_requested": True}, 200
+
+    def _should_stop(self) -> bool:
+        with self.lock:
+            return bool(self.stop_requested)
+
+    def _wait_if_paused(self) -> None:
+        while True:
+            with self.lock:
+                paused = bool(self.pause_requested)
+                stopped = bool(self.stop_requested)
+                if paused and not stopped:
+                    self._state = {**self._state, "message": "paused"}
+            if stopped or not paused:
+                return
+            self.resume_event.wait(timeout=0.2)
+
+    def _on_event(self, event) -> None:
+        data = event.to_dict() if hasattr(event, "to_dict") else dict(event)
+        # History stays COMPACT (no base64 images): full events are ~1.5 MB each
+        # and accumulating them server-side AND streaming them all to the browser
+        # is what froze Atlas on long runs. The camera panel falls back to the
+        # frame_url (raw dataset photo served on demand); the full latest event
+        # still rides along separately for the live debug/viz panels.
+        compact = _compact_event(data) or {}
+        with self.lock:
+            cfg = self.config
+            if cfg.get("dataset") and cfg.get("seq") is not None:
+                compact["frame_url"] = (
+                    "/datatest/rawframe?dataset=" + quote(str(cfg["dataset"]))
+                    + "&seq=" + quote(str(cfg["seq"]))
+                    + "&i=" + str(compact.get("frame_index", 0))
+                )
+            self.events.append(compact)
+            self.latest_event = data
+            self.metrics = _metrics_from_event_dicts(self.events)
+            self._state = {
+                **self._state,
+                "message": (
+                    f"live frame {data.get('frame_index', len(self.events) - 1) + 1}/"
+                    f"{data.get('total_frames', '?')} status={data.get('status', '-')}"
+                ),
+            }
 
     def _run(self, payload: dict) -> None:
         try:
@@ -3794,251 +3993,1027 @@ class DataTestRunSession:
                 payload.get("seq"),
                 matcher=str(payload.get("matcher", "faiss")),
                 zoom=int(payload.get("zoom", 15)),
+                reference_source=str(payload.get("reference_source", "dataset_ortho")),
                 use_gate=bool(payload.get("use_gate", True)),
+                gate_select=str(payload.get("gate_select", "rank")),
+                search_radius_m=float(payload.get("search_radius_m", 2000.0)),
+                max_search_radius_m=_parse_optional_float(payload.get("max_search_radius_m")),
+                top_k=max(1, int(payload.get("top_k", 10) or 10)),
                 lightglue_verify=bool(payload.get("lightglue_verify", False)),
+                include_match_debug=bool(payload.get("include_match_debug", True)),
+                query_preprocess=bool(payload.get("query_preprocess", False)),
+                high_rate_gsd_m=_parse_optional_float(payload.get("high_rate_gsd_m")),
+                high_rate_backend=str(payload.get("high_rate_backend", "lightglue")),
+                high_rate_match_interval=max(1, int(payload.get("high_rate_match_interval", 5) or 5)),
+                fusion_gate_k=float(payload.get("fusion_gate_k", 8.0)),
+                low_rate_every_n=max(1, int(payload.get("low_rate_every_n", 5) or 5)),
+                low_rate_uncertainty_m=_parse_optional_float(payload.get("low_rate_uncertainty_m")),
+                low_rate_run_on_loss=bool(payload.get("low_rate_run_on_loss", True)),
                 max_frames=(int(mf) if mf else None),
             )
-            self._set("running", f"{mode}: building reference + running (can take minutes)…")
-            # low_rate = matcher-only (proven gate path); high_rate/fusion = full
-            # pipeline via TestFlightRunner (additive real-data seam).
-            res = run_datatest(cfg) if mode == "low_rate" else run_datatest_pipeline(cfg, mode)
+            run_bits = [
+                cfg.dataset,
+                str(cfg.sequence_id or payload.get("seq") or "all"),
+                f"z{cfg.zoom}",
+                mode,
+                cfg.matcher,
+                cfg.reference_source,
+                "gate" if cfg.use_gate else "nogate",
+                cfg.gate_select,
+                f"s{cfg.search_radius_m:g}",
+                f"k{cfg.top_k}",
+            ]
+            if cfg.max_search_radius_m is not None:
+                run_bits.append(f"ms{cfg.max_search_radius_m:g}")
+            if cfg.lightglue_verify:
+                run_bits.append("verify")
+            if cfg.query_preprocess:
+                run_bits.append("qprep")
+            if cfg.include_match_debug:
+                run_bits.append("viz")
+            if mode in {"high_rate", "fusion"}:
+                run_bits.append(f"hr{cfg.high_rate_backend}")
+                run_bits.append(f"i{cfg.high_rate_match_interval}")
+                if cfg.high_rate_gsd_m is not None:
+                    run_bits.append(f"gsd{cfg.high_rate_gsd_m:g}")
+            if mode == "fusion":
+                run_bits.append(f"lr{cfg.low_rate_every_n}")
+                run_bits.append(f"fg{cfg.fusion_gate_k:g}")
+                if cfg.low_rate_uncertainty_m is not None:
+                    run_bits.append(f"unc{cfg.low_rate_uncertainty_m:g}")
+                run_bits.append("loss" if cfg.low_rate_run_on_loss else "noloss")
+            if cfg.max_frames:
+                run_bits.append(f"n{cfg.max_frames}")
+            ref_bits = [
+                cfg.dataset,
+                str(cfg.sequence_id or payload.get("seq") or "all"),
+                f"z{cfg.zoom}",
+                cfg.reference_source,
+            ]
+            cfg.work_dir = DATATEST_DIR / _slugify("_".join(ref_bits))
+            cfg.result_dir = DATATEST_DIR / _slugify("_".join(run_bits))
+            with self.lock:
+                self.run_name = cfg.result_dir.name
+                self.config = {
+                    "dataset": payload.get("dataset"),
+                    "seq": payload.get("seq"),
+                    "mode": mode,
+                    "matcher": cfg.matcher,
+                    "reference_source": cfg.reference_source,
+                    "zoom": cfg.zoom,
+                    "use_gate": cfg.use_gate,
+                    "gate_select": cfg.gate_select,
+                    "search_radius_m": cfg.search_radius_m,
+                    "max_search_radius_m": cfg.max_search_radius_m,
+                    "top_k": cfg.top_k,
+                    "lightglue_verify": cfg.lightglue_verify,
+                    "include_match_debug": cfg.include_match_debug,
+                    "query_preprocess": cfg.query_preprocess,
+                    "high_rate_gsd_m": cfg.high_rate_gsd_m,
+                    "high_rate_backend": cfg.high_rate_backend,
+                    "high_rate_match_interval": cfg.high_rate_match_interval,
+                    "fusion_gate_k": cfg.fusion_gate_k,
+                    "low_rate_every_n": cfg.low_rate_every_n,
+                    "low_rate_uncertainty_m": cfg.low_rate_uncertainty_m,
+                    "low_rate_run_on_loss": cfg.low_rate_run_on_loss,
+                    "max_frames": cfg.max_frames,
+                    "reference_run": cfg.work_dir.name,
+                }
+            self._set("running", f"{mode}: preparing reference cache + running…")
+            # Use the full TestFlightRunner path for every mode so Atlas can
+            # receive per-frame live events, including camera frames and matcher
+            # debug, while the run is still in progress.
+            res = run_datatest_pipeline(
+                cfg,
+                mode,
+                should_stop=self._should_stop,
+                wait_if_paused=self._wait_if_paused,
+                on_event=self._on_event,
+            )
+            if self._should_stop():
+                self._set("stopped", "stopped by user", run=cfg.result_dir.name)
+                return
             cep = None if res.cep50_m is None else round(res.cep50_m)
             self._set(
                 "done",
                 f"done — CEP50={cep} m  ({res.evaluated_frames}/{res.n_frames} frames)",
-                run=cfg.work_dir.name,
+                run=cfg.result_dir.name,
             )
         except Exception as exc:  # surface any failure to the UI
             logging.getLogger("atlas.datatest").exception("DataTest run failed")
-            self._set("error", f"{type(exc).__name__}: {exc}")
+            if self._should_stop():
+                self._set("stopped", "stopped by user")
+            else:
+                self._set("error", f"{type(exc).__name__}: {exc}")
 
 
 datatest_run_session = DataTestRunSession()
 
 
 def make_datatest_html() -> str:
-    """DataTest tab: select a dataset + part and replay it frame-by-frame.
+    """DataTest tab: Map/Test-Flight style debug UI with dataset input."""
+    return DATATEST_HTML_TEMPLATE.replace("__NAV__", _nav_bar_html("datatest"))
 
-    Two modes: Inspect (raw capture scrub, no matching) and Run replay
-    (a precomputed matched run: GT vs estimate over the dataset's own tiles)."""
-    return ("""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>DataTest</title>
+
+DATATEST_HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html>
+<head>
+<title>Atlas DataTest</title>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
- html,body{margin:0;height:100%;background:#0a1016;color:#cfe3ec;
-   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
- #wrap{display:flex;height:calc(100vh - 34px)}
- #map{flex:1 1 60%}
- #side{flex:0 0 40%;max-width:560px;display:flex;flex-direction:column;gap:8px;padding:10px;overflow:auto;background:#0a1016}
- #cam{width:100%;border:1px solid #16303d;background:#000;border-radius:4px}
- select,button{background:#0e1d28;color:#cfe3ec;border:1px solid #16303d;border-radius:4px;padding:4px 8px;font:inherit}
- button{cursor:pointer}
- #stats{font-size:13px;line-height:1.7;background:#0e1d28;border:1px solid #16303d;border-radius:4px;padding:8px}
- .lab{color:#7f97a3}
- #scrub{width:100%}
- .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
- select{flex:1;min-width:120px}
-</style></head><body>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #060a0d; color: #d7e3ea;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+  }
+  #wrap { display: grid; grid-template-columns: 340px 1fr; height: calc(100vh - 34px); min-height: 0; }
+  #side { border-right: 1px solid #16303d; background: #0b1117; overflow-y: auto; padding: 10px; min-height: 0; }
+  #main { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+  #map { min-height: 0; }
+  h3 { color: #00e5ff; font-size: 14px; margin: 0 0 8px; }
+  h4 { color: #8bc34a; font-size: 12px; margin: 10px 0 4px; }
+	  .panelbox { border: 1px solid #16303d; border-radius: 5px; padding: 8px 10px; margin: 8px 0; background: #0b1117; }
+	  .panelbox.inactive { opacity: 0.42; border-color: #263640; }
+	  .panelbox.inactive h4 { color: #607d8b; }
+	  .row.inactive { opacity: 0.42; }
+	  .row { display: flex; align-items: center; gap: 6px; margin: 5px 0; }
+  label, .muted { color: #8ea0aa; }
+  label { flex: 0 0 76px; }
+  select, input, button {
+    font: inherit; border-radius: 4px; border: 1px solid #344b57;
+    background: #0d1820; color: #d7e3ea; padding: 4px 7px; min-width: 0;
+  }
+  select, input { flex: 1; }
+  input[type="checkbox"] { flex: 0 0 auto; width: 16px; height: 16px; }
+  button { cursor: pointer; }
+  button.primary { border-color: #00bcd4; color: #001417; background: #00bcd4; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .metric { color: #8ea0aa; margin: 3px 0; }
+  .metric b { color: #fff; }
+  .run-card {
+    border: 1px solid #16303d; border-radius: 5px; padding: 7px 9px; margin: 6px 0;
+    background: #0d1820; cursor: pointer;
+  }
+  .run-card:hover, .run-card.active { border-color: #00e5ff; background: #0e2530; }
+  .run-card .t { color: #cfe1e8; font-weight: bold; }
+  .run-card .m { color: #8ea0aa; font-size: 11px; margin-top: 2px; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 9px; font-size: 11px; border: 1px solid #2a3a44; }
+  .pill.low { color: #00c853; border-color: #00c853; }
+  .pill.high { color: #f44336; border-color: #f44336; }
+  .pill.inspect { color: #ffd54f; border-color: #ffd54f; }
+  .pill.err { color: #ff7043; border-color: #ff7043; }
+  #transport { border-top: 1px solid #16303d; background: #0b141b; padding: 8px 10px; }
+  #transport .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+  #frame-label { color: #00e5ff; margin-left: auto; }
+  #schedule-strip { width: 100%; height: 14px; display: block; background: #10141c; border-radius: 3px; }
+  #error-canvas { width: 100%; height: 90px; display: block; background: #10141c; border-radius: 3px; margin-top: 3px; }
+  #scrubber { width: 100%; margin: 6px 0 0; }
+  .overlay-panel {
+    position: absolute; z-index: 600; background: rgba(5,8,11,0.92);
+    border: 1px solid #16303d; border-radius: 6px; padding: 8px 10px; font-size: 12px;
+    max-width: 300px;
+  }
+  .overlay-panel.dragging { opacity: 0.92; box-shadow: 0 8px 28px rgba(0,0,0,0.6); }
+  .overlay-panel.collapsed { width: auto !important; min-width: 0 !important; max-height: none !important; overflow: visible !important; }
+  .overlay-panel.collapsed .panel-body { display: none; }
+  .panel-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; cursor: move; user-select: none; touch-action: none; }
+  .panel-title h3 { margin: 0; }
+  .panel-collapse { background: #24323b; color: #d7e3ea; border: 1px solid #526571; border-radius: 3px; cursor: pointer; width: 22px; height: 22px; padding: 0; line-height: 1; }
+  #camera-panel { left: 56px; top: 10px; width: 250px; border-color: #00bcd4; }
+  #camera-frame { display: block; width: 224px; height: 224px; object-fit: contain; background: #111; border: 1px solid #444; margin: 0 auto; }
+  #camera-empty { color: #777; text-align: center; padding: 72px 0; border: 1px solid #333; }
+  #metrics-panel { right: 10px; top: 10px; width: 285px; border-color: #8bc34a; }
+  #metrics-panel h3 { color: #8bc34a; }
+  #faiss-panel { right: 10px; top: 236px; width: 285px; border-color: #ffd54f; }
+  #faiss-panel h3 { color: #ffd54f; }
+  #lightglue-panel { right: 10px; top: 360px; width: 430px; max-width: 430px; border-color: #8bc34a; max-height: 430px; overflow-y: auto; }
+  #lightglue-panel h3 { color: #8bc34a; }
+  #log-panel { left: 56px; bottom: 150px; width: 520px; max-width: 520px; border-color: #90a4ae; max-height: 320px; overflow-y: auto; }
+  #log-panel h3 { color: #cfd8dc; }
+  #log-list { display: flex; flex-direction: column; gap: 3px; max-height: 238px; overflow-y: auto; border-top: 1px solid #263640; margin-top: 6px; padding-top: 6px; }
+  .log-entry { color: #b8c7cf; border-bottom: 1px solid rgba(255,255,255,.06); padding: 2px 0; white-space: pre-wrap; word-break: break-word; }
+  .log-entry .ts { color: #78909c; }
+  .log-entry.info { color: #b8c7cf; }
+  .log-entry.warn { color: #ffd54f; }
+  .log-entry.error { color: #ff8a80; }
+  #match-viz { display: block; width: 100%; margin-top: 6px; border: 1px solid #444; border-radius: 4px; background: #111; }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 11px; }
+  th, td { text-align: right; border-bottom: 1px solid #333; padding: 2px 2px; }
+  th:first-child, td:first-child { text-align: left; }
+</style>
+</head>
+<body>
 __NAV__
 <div id="wrap">
- <div id="map"></div>
- <div id="side">
-   <div class="row"><span class="lab">Mode</span>
-     <select id="mode"><option value="inspect">Inspect (raw)</option><option value="replay">Run replay (matched)</option></select></div>
-   <div class="row" id="inspect-sel">
-     <span class="lab">Dataset</span><select id="dssel"></select>
-     <span class="lab">Part</span><select id="partsel"></select></div>
-   <div class="row" id="run-panel">
-     <button id="runbtn">&#9654; Run</button>
-     <select id="r-mode" style="flex:0" title="VBN module to test"><option value="low_rate">low_rate</option><option value="high_rate">high_rate</option><option value="fusion">fusion</option></select>
-     <select id="r-matcher" style="flex:0"><option value="faiss">faiss</option><option value="lightglue">lightglue</option></select>
-     <label class="lab"><input type="checkbox" id="r-gate" checked> gate</label>
-     <label class="lab"><input type="checkbox" id="r-verify"> verify</label>
-     <input id="r-maxframes" type="number" placeholder="max" title="max frames (blank = all)" style="width:74px;flex:0"></div>
-   <div class="lab" id="run-status" style="min-height:14px"></div>
-   <div class="row" id="replay-sel" style="display:none">
-     <span class="lab">Run</span><select id="runsel"></select></div>
-   <div class="lab" id="meta"></div>
-   <div id="params" class="lab" style="font-size:11px;background:#0e1d28;border:1px solid #16303d;border-radius:4px;padding:6px;white-space:pre-wrap"></div>
-   <img id="cam" alt="drone frame"/>
-   <div class="lab" style="font-size:11px">Camera = real drone photo &middot; map: <span style="color:#00e676">&#9679; GT</span><span id="estleg"> / <span style="color:#f44336">&#9679; estimate</span> / <span style="color:#ffd54f">&#9633; candidates</span></span></div>
-   <div id="stats">loading…</div>
-   <canvas id="errgraph" width="520" height="58" title="error (m) over frames" style="width:100%;height:58px;background:#0e1d28;border:1px solid #16303d;border-radius:4px"></canvas>
-   <div class="row">
-     <button id="play">&#9654; Play</button>
-     <span class="lab">Speed</span>
-     <select id="speed" style="flex:0"><option value="120">1&times;</option><option value="60">2&times;</option><option value="30">4&times;</option><option value="300">0.4&times;</option></select>
-   </div>
-   <input id="scrub" type="range" min="0" max="0" value="0"/>
- </div>
+  <div id="side">
+    <h3>DataTest Flight</h3>
+    <div class="panelbox">
+      <h4>Dataset Input</h4>
+      <div class="row"><label>Dataset</label><select id="dssel"></select></div>
+      <div class="row"><label>Part</label><select id="partsel"></select></div>
+      <div class="row"><label>Reference</label><select id="r-reference-source"><option value="atlas_esri">Atlas Esri tiles</option><option value="dataset_ortho">dataset ortho</option></select></div>
+    </div>
+    <div class="panelbox">
+      <h4>Flight Plan</h4>
+      <div class="row">
+        <button id="runbtn" class="primary">Start Flight</button>
+      </div>
+      <div class="row">
+        <button id="pause-run-btn">Pause</button>
+        <button id="resume-run-btn">Resume</button>
+        <button id="stop-run-btn">Stop</button>
+      </div>
+      <div class="row"><label>Max frames</label><input id="r-maxframes" type="number" placeholder="all" min="1"></div>
+      <div class="metric" id="run-status">idle</div>
+      <div class="metric">Uses the selected dataset route and frame order. Replay speed is controlled in the bottom transport.</div>
+    </div>
+    <div class="panelbox">
+      <h4>Camera Stream</h4>
+      <div class="row">
+        <button id="camera-start-btn" class="primary">Start Camera</button>
+        <button id="camera-pause-btn">Pause Camera</button>
+        <button id="camera-stop-btn">Stop Camera</button>
+      </div>
+      <div class="row"><label>Camera FPS</label><input id="camera-fps" type="number" value="4" min="0.2" max="60" step="0.5"></div>
+    </div>
+	    <div class="panelbox" id="vbn-module-panel">
+	      <h4>VBN Modules</h4>
+	      <div class="row"><label>Mode</label><select id="r-mode"><option value="low_rate">Low-rate only</option><option value="high_rate">High-rate only</option><option value="fusion">Fusion E2E</option></select></div>
+	      <div class="row"><label>Gate</label><input type="checkbox" id="r-gate" checked><span class="muted">spatial gate</span></div>
+	      <div class="row"><label>Gate Select</label><select id="r-gate-select"><option value="rank">rank</option><option value="nearest">nearest</option></select></div>
+	    </div>
+	    <div class="panelbox" id="low-rate-panel">
+	      <h4 id="low-rate-title">Low-Rate Params</h4>
+	      <div class="row"><label>LR matcher</label><select id="r-matcher"><option value="faiss">faiss</option><option value="lightglue">lightglue</option></select></div>
+	      <div class="row"><label>Search m</label><input id="r-search-radius" type="number" value="2000" min="0" step="50"></div>
+	      <div class="row"><label>Max Search m</label><input id="r-max-search-radius" type="number" value="3000" min="0" step="50"></div>
+	      <div class="row"><label>Top-K</label><input id="r-topk" type="number" value="10" min="1" step="1"></div>
+	      <div class="row"><label>Query Prep</label><input type="checkbox" id="r-query-prep"><span class="muted">square / GSD / north-up</span></div>
+	      <div class="row"><label>LightGlue Viz</label><input type="checkbox" id="r-lg-viz" checked><span class="muted">match debug</span></div>
+	      <div class="row"><label>LightGlue Verify</label><input type="checkbox" id="r-verify"><span class="muted">geometric verify</span></div>
+	      <div class="metric" id="low-rate-note">Used by Low-rate fixes and by the first seed/correction in High-rate/Fusion modes.</div>
+	    </div>
+	    <div class="panelbox" id="fusion-params-panel">
+	      <h4>Fusion Params</h4>
+	      <div class="row" data-mode-field="fusion"><label>Low-rate 1/N</label><input id="r-low-rate-n" type="number" value="5" min="1" step="1"></div>
+	      <div class="row" data-mode-field="high_rate fusion"><label>Gate k</label><input id="r-fusion-gate-k" type="number" value="8.0" min="0" step="0.5"></div>
+	      <div class="row" data-mode-field="fusion"><label>Uncert m</label><input id="r-low-rate-uncert" type="number" placeholder="off" min="0" step="10"></div>
+	      <div class="row" data-mode-field="fusion"><label>Run on loss</label><input type="checkbox" id="r-low-rate-on-loss" checked></div>
+	      <div class="metric">Fusion E2E mode uses these to coast with high-rate and periodically correct with low-rate.</div>
+	    </div>
+	    <div class="panelbox" id="high-rate-panel">
+	      <h4>High-Rate Params</h4>
+      <div class="row"><label>HR backend</label><select id="r-hr-backend"><option value="lightglue">lightglue</option><option value="patch">patch (DINOv3)</option></select></div>
+      <div class="row"><label>HR GSD m</label><input id="r-hr-gsd" type="number" placeholder="auto" min="0" step="0.1"></div>
+      <div class="row"><label>HR interval</label><input id="r-hr-interval" type="number" value="5" min="1" step="1"></div>
+      <div class="metric">High-rate runs on skipped/coast frames. Pure High-rate seeds from the first low-rate fix; Fusion adds periodic low-rate correction.</div>
+    </div>
+    <div class="panelbox">
+      <h4>Map Projection</h4>
+      <div class="row"><label>Camera</label><input type="checkbox" id="show-footprint" checked><span class="muted">GT footprint</span></div>
+      <div class="row"><label>Output</label><input type="checkbox" id="show-est-footprint" checked><span class="muted">estimated footprint</span></div>
+      <div class="row"><label>Search</label><input type="checkbox" id="show-search-area" checked><span class="muted">compare/search area</span></div>
+      <div class="row"><label>Tiles</label><input type="checkbox" id="show-candidates" checked><span class="muted">candidate tile boxes</span></div>
+    </div>
+    <div class="panelbox" id="loaded-box">
+      <h4>Loaded</h4>
+      <div class="metric">Source: <b id="ld-source">-</b></div>
+      <div class="metric">Frames: <b id="ld-frames">-</b></div>
+      <div class="metric">Mode: <b id="ld-mode">-</b></div>
+      <div class="metric">CEP50 / CEP90: <b id="ld-cep">-</b></div>
+      <div class="metric">Path: <b id="ld-path">-</b></div>
+    </div>
+    <div class="panelbox">
+      <h4>Runs</h4>
+      <button id="refresh-runs">Refresh</button>
+      <div id="run-list"><div class="muted">loading...</div></div>
+    </div>
+  </div>
+
+  <div id="main">
+    <div id="map"></div>
+    <div class="overlay-panel" id="camera-panel">
+      <h3>Camera Frame</h3>
+      <img id="camera-frame" alt="" style="display:none;">
+      <div id="camera-empty">no frame loaded</div>
+    </div>
+    <div class="overlay-panel" id="metrics-panel">
+      <h3>Live Metrics</h3>
+      <div class="metric">Status: <b id="m-status">-</b> <span id="m-pill"></span></div>
+      <div class="metric">Frame: <b id="m-frame">-</b></div>
+      <div class="metric">Error: <b id="m-error">-</b></div>
+      <div class="metric">Mean: <b id="m-mean">-</b></div>
+      <div class="metric">CEP50: <b id="m-cep50">-</b></div>
+      <div class="metric">CEP90: <b id="m-cep90">-</b></div>
+      <div class="metric">Valid / held: <b id="m-vh">0 / 0</b></div>
+      <div class="metric">Schedule: <b id="m-sched">-</b></div>
+      <div class="metric">Uncertainty: <b id="m-unc">-</b></div>
+      <div class="metric">GT: <b id="m-gt">-</b></div>
+      <div class="metric">Estimate: <b id="m-est">-</b></div>
+    </div>
+    <div class="overlay-panel" id="faiss-panel">
+      <h3>FAISS Retrieval</h3>
+      <div id="faiss-results"><div class="muted">no candidates</div></div>
+    </div>
+    <div class="overlay-panel" id="lightglue-panel">
+      <h3>LightGlue Matches</h3>
+      <div class="metric">Status: <b id="lg-status">off</b></div>
+      <div class="metric">Matches / inliers: <b id="lg-mi">-</b></div>
+      <div class="metric">Score: <b id="lg-score">-</b></div>
+      <div id="lg-verify"></div>
+      <div id="match-wrap" style="display:none;"><img id="match-viz" alt=""></div>
+    </div>
+    <div class="overlay-panel collapsed" id="log-panel">
+      <h3>Logs</h3>
+      <button id="log-clear-btn">Clear</button>
+      <div id="log-list"><div class="log-entry info"><span class="ts">--:--:--</span> DataTest UI ready</div></div>
+    </div>
+    <div id="transport">
+      <div class="controls">
+        <button onclick="seekTo(0)">|&#9664;</button>
+        <button onclick="step(-1)">&#9664; Step</button>
+        <button id="btn-play" class="primary" onclick="togglePlay()">Play</button>
+        <button onclick="step(1)">Step &#9654;</button>
+        <button onclick="seekTo(nFrames-1)">&#9654;|</button>
+        <label class="muted">Speed</label>
+        <select id="speed-select" style="flex:0"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option><option value="4">4x</option></select>
+        <label class="muted">FPS</label>
+        <input id="play-fps" type="number" value="4" min="0.2" max="60" step="0.5" style="flex:0 0 64px;">
+        <span id="frame-label">no dataset loaded</span>
+      </div>
+      <canvas id="schedule-strip" height="14"></canvas>
+      <canvas id="error-canvas" height="90"></canvas>
+      <input type="range" id="scrubber" min="0" max="0" value="0" step="1" oninput="onScrub(this.value)">
+    </div>
+  </div>
 </div>
+
 <script>
-let P=[],VIEW={hasEst:false,frameUrl:function(){return '';}},map=null,L_={},idx=0,timer=null;
-let MODE='inspect',DS=null,PART=null;
-function errColor(e){if(e==null)return '#9e9e9e';if(e<=200)return '#00c853';if(e<=1000)return '#ff9800';return '#f44336';}
+var DS=null, PART=null, runPoll=null, livePoll=null, liveDisplayTimer=null, liveNext=0, currentRun=null, currentBbox=null, liveActive=false, liveInputPreview=false;
+var cameraTimer=null, cameraStreamActive=false, cameraStreamPaused=false, cameraLoading=false, cameraStreamToken=0;
+var map=null, refTileLayer=null, frameIndex=[], routeIndex=[], nFrames=0, curIndex=0, playing=false, playTimer=null;
+var trueMarker=null, estimatedMarker=null, footprintLayer=null, estimatedFootprintLayer=null, compareAreaLayer=null, errorLine=null, fullTrackLayer=null, routeLayer=null, trailLayer=null, candidateLayer=null;
+var showProj={footprint:true, estFootprint:true, searchArea:true, candidates:true};
+var lastRunStatusText='';
+
 function $(id){return document.getElementById(id);}
-function drawErrGraph(cursor){
-  const cv=$('errgraph'); if(!cv)return; const ctx=cv.getContext('2d');
-  const W=cv.width,H=cv.height; ctx.clearRect(0,0,W,H);
-  if(!VIEW.hasEst||!P.length){ctx.fillStyle='#7f97a3';ctx.font='11px monospace';ctx.fillText('(no error curve in inspect mode)',8,33);return;}
-  const errs=P.map(function(p){return p.err;});
-  const fin=errs.filter(function(e){return e!=null;});
-  const mx=fin.length?Math.max.apply(null,fin):1; const n=P.length;
-  ctx.strokeStyle='#ff9800'; ctx.lineWidth=1; ctx.beginPath(); let started=false;
-  for(let i=0;i<n;i++){const e=errs[i];const x=n>1?i/(n-1)*(W-2)+1:1;
-    if(e==null){started=false;continue;}
-    const y=H-3-(e/mx)*(H-14);
-    if(!started){ctx.moveTo(x,y);started=true;}else{ctx.lineTo(x,y);}}
-  ctx.stroke();
-  if(cursor!=null){const cx=n>1?cursor/(n-1)*(W-2)+1:1;
-    ctx.strokeStyle='#00e5ff';ctx.beginPath();ctx.moveTo(cx,0);ctx.lineTo(cx,H);ctx.stroke();}
-  ctx.fillStyle='#7f97a3';ctx.font='10px monospace';ctx.fillText('err max '+Math.round(mx)+'m',6,11);
+function addLog(level,msg){
+  var list=$('log-list'); if(!list)return;
+  var row=document.createElement('div'), ts=new Date().toLocaleTimeString();
+  row.className='log-entry '+(level||'info');
+  row.innerHTML='<span class="ts">'+ts+'</span> '+String(msg);
+  list.appendChild(row);
+  while(list.children.length>300)list.removeChild(list.firstChild);
+  list.scrollTop=list.scrollHeight;
 }
-
-function setupMap(bbox,tilesUrl,zoom){
-  if(map){map.remove();}
-  const b=bbox, rb=L.latLngBounds([[b[0],b[2]],[b[1],b[3]]]);
-  const minZ = zoom ? Math.max(1,zoom-5) : 8;
-  map=L.map('map',{preferCanvas:true,minZoom:minZ,maxZoom:19,maxBounds:rb.pad(1.0),maxBoundsViscosity:0.7});
-  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Esri'}).addTo(map);
-  if(tilesUrl){ L.tileLayer(tilesUrl,{minNativeZoom:zoom,maxNativeZoom:zoom,maxZoom:19,bounds:rb,noWrap:true,opacity:0.97}).addTo(map); }
-  map.fitBounds(rb);
-  L.rectangle(rb,{color:'#2196f3',weight:1,fill:false,dashArray:'4'}).addTo(map);
-  L.polyline(P.filter(function(p){return p.gt;}).map(function(p){return p.gt;}),{color:'#00e676',weight:1.5,opacity:0.30}).addTo(map);
-  L_.trail=L.polyline([],{color:'#00e676',weight:3,opacity:0.9}).addTo(map);
-  L_.err=L.polyline([],{color:'#f44336',weight:1.5,opacity:0.7}).addTo(map);
-  L_.gt=L.circleMarker(rb.getCenter(),{radius:7,color:'#fff',fillColor:'#00e676',fillOpacity:1,weight:2}).addTo(map);
-  L_.est=L.circleMarker(rb.getCenter(),{radius:6,color:'#f44336',fillColor:'#f44336',fillOpacity:0.9,weight:1});
-  if(VIEW.hasEst) L_.est.addTo(map);
-  L_.cand=L.layerGroup().addTo(map);
-  $('estleg').style.display=VIEW.hasEst?'inline':'none';
-  const sc=$('scrub'); sc.max=Math.max(0,P.length-1); sc.value=0; sc.oninput=function(){seek(parseInt(sc.value));};
-  seek(0);
-}
-function seek(i){
-  if(!P.length)return; idx=Math.max(0,Math.min(P.length-1,i));
-  const p=P[idx];
-  if(p.gt) L_.gt.setLatLng(p.gt);
-  if(VIEW.hasEst && p.est){L_.est.setLatLng(p.est);L_.est.setStyle({color:errColor(p.err),fillColor:errColor(p.err)});
-    L_.err.setLatLngs(p.gt?[p.gt,p.est]:[]);}
-  else {L_.err.setLatLngs([]);}
-  L_.trail.setLatLngs(P.slice(0,idx+1).filter(function(q){return q.gt;}).map(function(q){return q.gt;}));
-  if(L_.cand){L_.cand.clearLayers();
-    if(VIEW.hasEst&&p.cand){p.cand.forEach(function(c){L.circleMarker(c,{radius:3,color:'#ffd54f',weight:1,fill:false,opacity:0.6}).addTo(L_.cand);});}}
-  drawErrGraph(idx);
-  $('cam').src=VIEW.frameUrl(idx,p);
-  $('scrub').value=idx;
-  let h='frame <b>'+(idx+1)+' / '+P.length+'</b><br>';
-  if(VIEW.hasEst){
-    const errs=P.slice(0,idx+1).map(function(q){return q.err;}).filter(function(e){return e!=null;}).sort(function(a,b){return a-b;});
-    const cep=errs.length?errs[Math.floor(errs.length*0.5)]:null;
-    h+='<span class="lab">status</span> '+p.status+'<br>'+
-       '<span class="lab">error</span> <span style="color:'+errColor(p.err)+'">'+(p.err==null?'held':Math.round(p.err)+' m')+'</span><br>'+
-       '<span class="lab">CEP50 so far</span> '+(cep==null?'n/a':Math.round(cep)+' m')+'<br>'+
-       '<span class="lab">est</span> '+(p.est?p.est[0].toFixed(5)+', '+p.est[1].toFixed(5):'n/a')+'<br>';
-  } else {
-    h+='<span class="lab">alt</span> '+(p.alt==null?'n/a':Math.round(p.alt)+' m')+
-       '  <span class="lab">heading</span> '+(p.heading==null?'n/a':Math.round(p.heading)+'&deg;')+'<br>';
+function setRunStatus(msg,level){
+  $('run-status').textContent=msg;
+  if(msg!==lastRunStatusText){
+    lastRunStatusText=msg;
+    addLog(level||((String(msg).toLowerCase().indexOf('error')>=0||String(msg).toLowerCase().indexOf('fail')>=0)?'error':'info'),msg);
   }
-  h+='<span class="lab">GT</span> '+(p.gt?p.gt[0].toFixed(5)+', '+p.gt[1].toFixed(5):'n/a');
-  $('stats').innerHTML=h;
 }
-function step(){if(idx>=P.length-1){stop();return;}seek(idx+1);}
-function play(){if(timer)return;const ms=parseInt($('speed').value);timer=setInterval(step,ms);$('play').innerHTML='&#10073;&#10073; Pause';}
-function stop(){if(timer){clearInterval(timer);timer=null;}$('play').innerHTML='&#9654; Play';}
+window.addEventListener('error',function(e){addLog('error','JS error: '+e.message);});
+window.addEventListener('unhandledrejection',function(e){addLog('error','Promise rejection: '+(e.reason&&e.reason.message?e.reason.message:e.reason));});
+function fmtMeters(v){ if(v===null||v===undefined||!isFinite(v)) return '-'; return v>=1000?(v/1000).toFixed(2)+' km':v.toFixed(1)+' m'; }
+function coord(p){ return p ? (p.lat.toFixed(6)+', '+p.lon.toFixed(6)) : '-'; }
+function arrPos(a){ return a ? {lat:Number(a[0]), lon:Number(a[1])} : null; }
+function errColor(e){ if(e==null)return '#9e9e9e'; if(e<=200)return '#00c853'; if(e<=1000)return '#ff9800'; return '#f44336'; }
+function sourceClass(ev){ if(!ev.estimated_position) return 'inspect'; if(ev.low_rate_ran===false || ev.status==='coast_predicted' || ev.schedule_reason==='coast') return 'high'; return 'low'; }
+function tileBounds(lat, lon, z){ var n=Math.pow(2,z), xt=Math.floor((lon+180)/360*n), lr=lat*Math.PI/180, yt=Math.floor((1-Math.asinh(Math.tan(lr))/Math.PI)/2*n); function lonAt(x){return x/n*360-180;} function latAt(y){return Math.atan(Math.sinh(Math.PI*(1-2*y/n)))*180/Math.PI;} return {north:latAt(yt),south:latAt(yt+1),west:lonAt(xt),east:lonAt(xt+1)}; }
+function haversineM(a,b,c,d){ var R=6371000, r=Math.PI/180, dLat=(c-a)*r, dLon=(d-b)*r; var x=Math.sin(dLat/2)**2+Math.cos(a*r)*Math.cos(c*r)*Math.sin(dLon/2)**2; return 2*R*Math.asin(Math.sqrt(x)); }
+function offsetLatLon(lat, lon, eastM, northM){ var R=6371000, rr=Math.PI/180, dLat=(northM/R)/rr, cosLat=Math.max(1e-9,Math.cos(lat*rr)); var dLon=(eastM/(R*cosLat))/rr; return {lat:lat+dLat, lon:lon+dLon}; }
+function cameraFootprint(lat, lon, altM, fovDeg, headingDeg){
+  var side=2*(altM||466)*Math.tan((fovDeg||60)*Math.PI/360), half=side/2, h=(headingDeg||0)*Math.PI/180;
+  return [[-half,half],[half,half],[half,-half],[-half,-half]].map(function(c){
+    var right=c[0], forward=c[1];
+    var east=right*Math.cos(h)+forward*Math.sin(h), north=-right*Math.sin(h)+forward*Math.cos(h);
+    return offsetLatLon(lat,lon,east,north);
+  });
+}
+function ensureFootprints(ev){
+  var alt=ev.alt_m || (ev.true_position&&ev.true_position.alt_m) || 466;
+  var heading=ev.heading_deg || (ev.true_position&&ev.true_position.heading_deg) || 0;
+  if(ev.true_position && (!ev.footprint || !ev.footprint.length)){
+    ev.footprint=cameraFootprint(ev.true_position.lat,ev.true_position.lon,alt,60,heading);
+  }
+  if(ev.estimated_position && (!ev.estimated_footprint || !ev.estimated_footprint.length)){
+    ev.estimated_footprint=cameraFootprint(ev.estimated_position.lat,ev.estimated_position.lon,alt,60,heading);
+  }
+  return ev;
+}
+function markerIcon(color){ return L.divIcon({className:'', html:'<div style="width:14px;height:14px;border-radius:50%;background:'+color+';border:2px solid #111;box-shadow:0 0 0 2px rgba(255,255,255,.75);"></div>', iconSize:[18,18], iconAnchor:[9,9]}); }
+function squareIcon(color){ return L.divIcon({className:'', html:'<div style="width:13px;height:13px;background:'+color+';border:2px solid #111;box-shadow:0 0 0 2px rgba(255,255,255,.75);"></div>', iconSize:[18,18], iconAnchor:[9,9]}); }
 
-async function loadInspect(){
-  stop();
-  if(!DS||!PART){return;}
-  const d=await (await fetch('/api/datatest/inspect?dataset='+encodeURIComponent(DS)+'&seq='+encodeURIComponent(PART))).json();
-  if(d.error){$('stats').textContent=d.error;return;}
-  P=d.points||[];
-  VIEW={hasEst:false,frameUrl:function(i,p){return '/datatest/rawframe?dataset='+encodeURIComponent(DS)+'&seq='+encodeURIComponent(PART)+'&i='+p.i;}};
-  $('meta').textContent=d.dataset+' / '+d.sequence_id+'  '+d.n_frames+' frames'+(d.stride>1?' (every '+d.stride+')':'');
-  $('params').textContent='INSPECT (raw capture, no matching)\\n'+d.dataset+' / '+d.sequence_id+'   frames '+d.n_frames+(d.stride>1?'  (every '+d.stride+')':'')+'   '+(d.has_map?'has reference map':'no reference map');
-  setupMap(d.bbox,null,null);
+function normalizeCandidates(cands){
+  return (cands||[]).map(function(c,i){
+    if(Array.isArray(c)) return {lat:Number(c[0]), lon:Number(c[1]), rank:i+1};
+    return {lat:Number(c.lat), lon:Number(c.lon), rank:c.rank==null?i+1:c.rank, tile_id:c.tile_id, distance:c.distance, score:c.score};
+  }).filter(function(c){return isFinite(c.lat)&&isFinite(c.lon);});
 }
-async function loadRun(run){
-  stop();
-  const d=await (await fetch('/api/datatest/replay?run='+encodeURIComponent(run))).json();
-  if(d.error){$('stats').textContent=d.error;return;}
-  P=d.points||[];
-  VIEW={hasEst:true,frameUrl:function(i,p){return '/datatest/frame?run='+encodeURIComponent(run)+'&i='+i;}};
-  $('meta').textContent=d.dataset+'/'+d.sequence_id+'  '+(d.mode||'')+'  '+d.n_frames+' frames';
-  $('params').textContent=
-    'mode: '+(d.mode||'?')+'   matcher: '+(d.matcher||'?')+'   backbone: '+(d.backbone||'?')+'/'+(d.descriptor||'?')+'\\n'+
-    'zoom z'+d.zoom+'   tiles '+d.n_tiles+'   gate '+(d.gated?'on':'off')+'   verify '+(d.lightglue_verify?'on':'off')+'   match_gsd '+(d.match_gsd?'on':'off')+'\\n'+
-    'alt '+(d.default_alt_m||'?')+'m   fov '+(d.fov_deg||'?')+'°\\n'+
-    'CEP50 '+(d.cep50_m?Math.round(d.cep50_m)+'m':'n/a')+'   CEP90 '+(d.cep90_m?Math.round(d.cep90_m)+'m':'n/a')+'   held '+(d.held_rate!=null?Math.round(100*d.held_rate)+'%':'n/a')+'   eval '+(d.evaluated_frames!=null?d.evaluated_frames:'?')+'/'+d.n_frames;
-  setupMap(d.bbox,'/datatest/tiles/'+encodeURIComponent(run)+'/{z}/{x}/{y}.png',d.zoom);
+function normalizeInspectPoint(p,total){
+  return {frame_index:p.i, total_frames:total, t_sec:p.i, matcher:'inspect', status:'raw_frame',
+    true_position:arrPos(p.gt), estimated_position:null, footprint:[], estimated_footprint:null,
+    error_m:null, candidates:[], zoom:null, low_rate_ran:false, schedule_reason:'inspect',
+    frame_url:'/datatest/rawframe?dataset='+encodeURIComponent(DS)+'&seq='+encodeURIComponent(PART)+'&i='+p.i,
+    alt_m:p.alt, heading_deg:p.heading};
 }
-async function fillParts(){
-  const r=await (await fetch('/api/datatest/parts?dataset='+encodeURIComponent(DS))).json();
-  const sel=$('partsel'); sel.innerHTML='';
-  (r.parts||[]).forEach(function(p){var o=document.createElement('option');o.value=p.sequence_id;
-    o.textContent=p.sequence_id+' ('+p.n_frames+'f'+(p.has_map?'':', no map')+')'; sel.appendChild(o);});
-  if(r.error){$('stats').textContent=r.error;}
-  PART=(r.parts&&r.parts.length)?r.parts[0].sequence_id:null;
-  if(PART) loadInspect(); else $('stats').textContent='No parts for this dataset.';
+function normalizeReplayPoint(p,total,run){
+  var ev=p.event||{};
+  ev.frame_index = ev.frame_index==null ? (p.frame_index==null?p.i:p.frame_index) : ev.frame_index;
+  ev.total_frames = ev.total_frames==null ? total : ev.total_frames;
+  ev.t_sec = ev.t_sec==null ? (p.t_sec==null?p.i:p.t_sec) : ev.t_sec;
+  ev.matcher = ev.matcher || 'datatest';
+  ev.status = ev.status || p.status || '';
+  ev.true_position = ev.true_position || arrPos(p.gt);
+  ev.estimated_position = ev.estimated_position || arrPos(p.est);
+  ev.error_m = ev.error_m==null ? p.err : ev.error_m;
+  ev.footprint = ev.footprint || [];
+  ev.estimated_footprint = ev.estimated_footprint || null;
+  ev.candidates = normalizeCandidates(ev.candidates || p.cand);
+  ev.low_rate_ran = ev.low_rate_ran === undefined ? true : ev.low_rate_ran;
+  ev.schedule_reason = ev.schedule_reason || (ev.low_rate_ran===false?'coast':'periodic');
+  ev.frame_url = '/datatest/frame?run='+encodeURIComponent(run)+'&i='+p.i;
+  return ev;
 }
-async function fillDatasets(){
-  const r=await (await fetch('/api/datatest/datasets')).json();
-  const sel=$('dssel'); sel.innerHTML='';
-  (r.datasets||[]).filter(function(d){return d.available;}).forEach(function(d){var o=document.createElement('option');o.value=d.dataset;o.textContent=d.label;sel.appendChild(o);});
-  sel.onchange=function(){DS=sel.value;fillParts();};
-  $('partsel').onchange=function(){PART=$('partsel').value;loadInspect();};
-  if(sel.options.length){DS=sel.options[0].value;await fillParts();}
+function normalizeLiveEvent(ev){
+  ev.candidates = normalizeCandidates(ev.candidates || []);
+  ev.footprint = ev.footprint || [];
+  ev.estimated_footprint = ev.estimated_footprint || null;
+  ev.low_rate_ran = ev.low_rate_ran === undefined ? true : ev.low_rate_ran;
+  ev.schedule_reason = ev.schedule_reason || (ev.low_rate_ran===false?'coast':'periodic');
+  return ev;
 }
-async function fillRuns(){
-  let r={runs:[]}; try{r=await (await fetch('/api/datatest/runs')).json();}catch(e){}
-  const sel=$('runsel'); sel.innerHTML='';
-  (r.runs||[]).forEach(function(run){var o=document.createElement('option');o.value=run.run;
-    o.textContent=run.run+' ('+run.n_frames+'f, CEP50='+(run.cep50_m?Math.round(run.cep50_m)+'m':'n/a')+(run.gated?', gated':'')+')';sel.appendChild(o);});
-  sel.onchange=function(){loadRun(sel.value);};
-  if((r.runs||[]).length) loadRun(r.runs[0].run);
-  else $('stats').textContent='No matched runs yet. Generate one: python -m vns.datatest --dataset uav_visloc --seq 03';
+
+function routePoints(){
+  var source=routeIndex.length?routeIndex:frameIndex;
+  return source.map(function(e){return e.true_position?[e.true_position.lat,e.true_position.lon]:null;}).filter(Boolean);
 }
-function setMode(m){
-  MODE=m;
-  $('inspect-sel').style.display = m==='inspect'?'flex':'none';
-  $('run-panel').style.display = m==='inspect'?'flex':'none';
-  $('run-status').style.display = m==='inspect'?'block':'none';
-  $('replay-sel').style.display = m==='replay'?'flex':'none';
-  stop();
-  if(m==='inspect'){ if(DS&&PART) loadInspect(); else fillDatasets(); }
-  else { fillRuns(); }
+function drawFullRoute(){
+  if(!map)return;
+  if(routeLayer){map.removeLayer(routeLayer);routeLayer=null;}
+  routeLayer=L.layerGroup().addTo(map);
+  fullTrackLayer=null;
+  var track=routePoints();
+  if(track.length){
+    fullTrackLayer=L.polyline(track,{color:'#00ff7f',weight:4,opacity:.95}).addTo(routeLayer).bindTooltip('dataset GT route');
+    L.circleMarker(track[0],{radius:5,color:'#001',weight:2,fillColor:'#00ff7f',fillOpacity:1}).addTo(routeLayer).bindTooltip('route start');
+    L.circleMarker(track[track.length-1],{radius:5,color:'#001',weight:2,fillColor:'#ffeb3b',fillOpacity:1}).addTo(routeLayer).bindTooltip('route end');
+  }
 }
-let runPoll=null;
-function pollRun(){
-  fetch('/api/datatest/run/status').then(function(r){return r.json();}).then(function(s){
-    $('run-status').textContent='run: '+s.status+(s.message?' — '+s.message:'');
-    if(s.status==='done'){clearInterval(runPoll);runPoll=null;$('runbtn').disabled=false;
-      $('mode').value='replay';setMode('replay');
-      if(s.run){setTimeout(function(){$('runsel').value=s.run;loadRun(s.run);},400);}}
-    else if(s.status==='error'){clearInterval(runPoll);runPoll=null;$('runbtn').disabled=false;}
+function setupMap(bbox, tileUrl, zoom){
+  if(map){ map.remove(); }
+  var b=bbox||[0,0,0,0], rb=L.latLngBounds([[b[0],b[2]],[b[1],b[3]]]);
+  map=L.map('map',{preferCanvas:true});
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Esri'}).addTo(map);
+  if(tileUrl){ refTileLayer=L.tileLayer(tileUrl,{minNativeZoom:zoom,maxNativeZoom:zoom,maxZoom:19,bounds:rb,noWrap:true,opacity:.95}).addTo(map); }
+  L.control.layers(null, refTileLayer?{'DataTest reference tiles':refTileLayer}:{}, {collapsed:true, position:'topright'}).addTo(map);
+  map.fitBounds(rb, {padding:[36,36], maxZoom:16});
+  L.rectangle(rb,{color:'#2196f3',weight:1,fill:false,dashArray:'4'}).addTo(map);
+  drawFullRoute();
+  trailLayer=L.polyline([],{color:'#00e676',weight:3,opacity:.9}).addTo(map);
+  candidateLayer=L.layerGroup().addTo(map);
+  trueMarker=null; estimatedMarker=null; footprintLayer=null; estimatedFootprintLayer=null; compareAreaLayer=null; errorLine=null;
+  $('scrubber').max=Math.max(0,nFrames-1); $('scrubber').value=0;
+  setTimeout(function(){map.invalidateSize();},100);
+}
+
+function selectedCandidateIndex(ev){
+  var est=ev.estimated_position, cands=ev.candidates||[];
+  if(!est||!cands.length)return -1;
+  var best=-1, bestD=Infinity;
+  cands.forEach(function(c,i){var d=haversineM(est.lat,est.lon,c.lat,c.lon); if(d<bestD){bestD=d;best=i;}});
+  return best;
+}
+function renderFaissPanel(ev){
+  var cands=ev.candidates||[], el=$('faiss-results');
+  if(!cands.length){el.innerHTML='<div class="muted">no candidates</div>';return;}
+  var truth=ev.true_position, sel=selectedCandidateIndex(ev), minI=-1, minE=Infinity;
+  var diag=ev.matcher_debug&&ev.matcher_debug.retrieval;
+  var html='';
+  if(diag){
+    html+='<div class="muted" style="margin-bottom:4px;">GT nearest tile: '+(diag.gt_nearest_tile_id==null?'-':diag.gt_nearest_tile_id)+' · rank '+(diag.gt_nearest_rank==null?'out':diag.gt_nearest_rank)+' · best top-K err '+(diag.topk_best_error_m==null?'-':Number(diag.topk_best_error_m).toFixed(0)+'m')+'</div>';
+  }
+  html+='<table><thead><tr><th>rk</th><th>tile</th><th>dist</th><th>score</th><th>err</th></tr></thead><tbody>';
+  cands.slice(0,10).forEach(function(c,i){
+    var e=truth?haversineM(truth.lat,truth.lon,c.lat,c.lon):null; if(e!=null&&e<minE){minE=e;minI=i;}
+    var st=i===sel?' style="color:#00e676;font-weight:600;"':'';
+    html+='<tr'+st+'><td>'+(c.rank||i+1)+(i===minI?' ✓':'')+'</td><td>'+(c.tile_id==null?'-':c.tile_id)+'</td><td>'+(c.distance==null?'-':Number(c.distance).toFixed(4))+'</td><td>'+(c.score==null?'-':Number(c.score).toFixed(3))+'</td><td>'+(e==null?'-':e.toFixed(0))+'</td></tr>';
+  });
+  el.innerHTML=html+'</tbody></table>';
+}
+function renderVerifyTable(debug){
+  var el=$('lg-verify'), v=debug&&debug.verify, checks=v&&v.checks;
+  if(!checks||!checks.length){el.innerHTML='';return;}
+  var html='<div class="muted">verify '+(v.accepted||0)+'/'+(v.checked||checks.length)+' accepted</div><table><thead><tr><th>rk</th><th>tile</th><th>inl</th><th>score</th><th>status</th></tr></thead><tbody>';
+  checks.forEach(function(c){var ok=c.accepted, col=ok?'#00e676':'#ff7043'; html+='<tr style="color:'+col+'"><td>'+c.rank+'</td><td>'+(c.source_id==null?'-':c.source_id)+'</td><td>'+c.n_inliers+'</td><td>'+Number(c.score||0).toFixed(3)+'</td><td>'+(ok?'✓':'× '+(c.reason||''))+'</td></tr>';});
+  el.innerHTML=html+'</tbody></table>';
+}
+function showMatchViz(debug){ var wrap=$('match-wrap'), img=$('match-viz'); if(!debug||!debug.match_viz_b64){wrap.style.display='none';return;} img.src='data:image/'+(debug.match_viz_format||'jpeg')+';base64,'+debug.match_viz_b64; wrap.style.display='block'; }
+
+function drawEvent(ev){
+  if(!map||!ev)return;
+  ev=ensureFootprints(ev);
+  if(footprintLayer){map.removeLayer(footprintLayer);footprintLayer=null;}
+  if(compareAreaLayer){map.removeLayer(compareAreaLayer);compareAreaLayer=null;}
+  if(estimatedFootprintLayer){map.removeLayer(estimatedFootprintLayer);estimatedFootprintLayer=null;}
+  if(showProj.footprint&&ev.footprint&&ev.footprint.length){ footprintLayer=L.polygon(ev.footprint.map(function(p){return[p.lat,p.lon];}),{color:'#00e5ff',weight:2,fillColor:'#00e5ff',fillOpacity:.12}).addTo(map).bindTooltip('camera footprint');}
+  var debug=ev.matcher_debug||{}, bounds=debug.mosaic_crop_bounds;
+  if(showProj.searchArea&&bounds&&bounds.polygon&&bounds.polygon.length){ compareAreaLayer=L.polygon(bounds.polygon.map(function(p){return[p.lat,p.lon];}),{color:'#ffd54f',weight:2,fillColor:'#ffd54f',fillOpacity:.14}).addTo(map).bindTooltip('search area');}
+  if(ev.true_position){var t=[ev.true_position.lat,ev.true_position.lon]; if(!trueMarker)trueMarker=L.marker(t,{icon:markerIcon('#00e676')}).addTo(map).bindTooltip('truth'); else trueMarker.setLatLng(t);}
+  var cls=sourceClass(ev), col=cls==='high'?'#f44336':'#00c853';
+  if(ev.estimated_position){var e=[ev.estimated_position.lat,ev.estimated_position.lon]; if(estimatedMarker)map.removeLayer(estimatedMarker); estimatedMarker=(cls==='high'?L.circleMarker(e,{radius:7,color:'#111',weight:2,fillColor:col,fillOpacity:.95}):L.marker(e,{icon:squareIcon(col)})).addTo(map).bindTooltip(cls==='high'?'HIGH high_rate':'LOW low_rate'); if(ev.true_position){if(errorLine)map.removeLayer(errorLine); errorLine=L.polyline([[ev.true_position.lat,ev.true_position.lon],e],{color:col,weight:2,dashArray:'5,5'}).addTo(map);}}
+  else { if(estimatedMarker){map.removeLayer(estimatedMarker);estimatedMarker=null;} if(errorLine){map.removeLayer(errorLine);errorLine=null;} }
+  if(showProj.estFootprint&&ev.estimated_footprint&&ev.estimated_footprint.length){ estimatedFootprintLayer=L.polygon(ev.estimated_footprint.map(function(p){return[p.lat,p.lon];}),{color:'#ff4da6',weight:2,fillColor:'#ff4da6',fillOpacity:.12}).addTo(map).bindTooltip('matched footprint');}
+  candidateLayer.clearLayers(); var sel=selectedCandidateIndex(ev);
+  if(showProj.candidates)(ev.candidates||[]).slice(0,5).forEach(function(c,i){var cc=i===sel?'#00e676':'#c9a227'; if(ev.zoom!=null){var b=tileBounds(c.lat,c.lon,ev.zoom); L.rectangle([[b.south,b.west],[b.north,b.east]],{color:cc,weight:i===sel?2:1,fillColor:cc,fillOpacity:i===sel?.20:.07}).addTo(candidateLayer);} L.circleMarker([c.lat,c.lon],{radius:3,color:cc,fillColor:cc,fillOpacity:.9,weight:1}).addTo(candidateLayer);});
+  trailLayer.setLatLngs(frameIndex.slice(0,curIndex+1).map(function(x){return x.true_position?[x.true_position.lat,x.true_position.lon]:null;}).filter(Boolean));
+  if(ev.camera_frame_b64){$('camera-frame').src='data:image/'+(ev.camera_frame_format||'jpeg')+';base64,'+ev.camera_frame_b64;}
+  else if(ev.frame_url){$('camera-frame').src=ev.frame_url+'&_='+curIndex;}
+  $('camera-frame').style.display=(ev.camera_frame_b64||ev.frame_url)?'block':'none'; $('camera-empty').style.display=(ev.camera_frame_b64||ev.frame_url)?'none':'block';
+  renderMetrics(ev); renderFaissPanel(ev); renderVerifyTable(debug); showMatchViz(debug);
+  $('lg-status').textContent=ev.matcher_debug?'on':'matcher is '+(ev.matcher||'-');
+  $('lg-mi').textContent=(debug.n_matches==null?'-':debug.n_matches)+' / '+(debug.n_inliers==null?'-':debug.n_inliers);
+  $('lg-score').textContent=debug.score==null?'-':Number(debug.score).toFixed(3);
+}
+function renderMetrics(ev){
+  var seen=frameIndex.slice(0,curIndex+1), errs=seen.map(function(x){return x.error_m;}).filter(function(x){return x!=null;}).sort(function(a,b){return a-b;});
+  var mean=errs.length?errs.reduce(function(a,b){return a+b;},0)/errs.length:null, cep50=errs.length?errs[Math.floor(errs.length*.5)]:null, cep90=errs.length?errs[Math.min(errs.length-1,Math.floor(errs.length*.9))]:null;
+  $('m-status').textContent=ev.status||'-'; $('m-pill').innerHTML='<span class="pill '+sourceClass(ev)+'">'+sourceClass(ev)+'</span>';
+  $('m-frame').textContent=(curIndex+1)+' / '+nFrames; $('m-error').textContent=fmtMeters(ev.error_m); $('m-mean').textContent=fmtMeters(mean); $('m-cep50').textContent=fmtMeters(cep50); $('m-cep90').textContent=fmtMeters(cep90);
+  $('m-vh').textContent=errs.length+' / '+seen.filter(function(x){return x.estimated_position==null&&x.status!=='raw_frame';}).length;
+  $('m-sched').textContent=ev.schedule_reason||'-'; $('m-unc').textContent=fmtMeters(ev.uncertainty_m);
+  $('m-gt').textContent=coord(ev.true_position); $('m-est').textContent=coord(ev.estimated_position);
+  var label='#'+((ev.frame_index==null?curIndex:ev.frame_index)+1)+' / '+nFrames+' · '+(ev.status||'-')+' · err '+fmtMeters(ev.error_m);
+  $('frame-label').textContent=label;
+  var camTitle=$('camera-panel').querySelector('.panel-title h3');
+  if(camTitle)camTitle.textContent='Camera Frame  '+label;
+}
+function drawScheduleStrip(){
+  var c=$('schedule-strip'); c.width=c.clientWidth||700; var ctx=c.getContext('2d'), W=c.width,H=c.height; ctx.clearRect(0,0,W,H); if(!nFrames)return; var bw=W/nFrames;
+  frameIndex.forEach(function(f,i){var cls=sourceClass(f); ctx.fillStyle=f.status==='raw_frame'?'#ffd54f':(cls==='high'?'#f44336':'#00bcd4'); ctx.fillRect(i*bw,0,Math.max(1,bw),H);});
+  ctx.fillStyle='#fff'; ctx.fillRect(curIndex*bw,0,Math.max(1,bw),H);
+}
+function drawErrorCurve(){
+  var c=$('error-canvas'); c.width=c.clientWidth||700; var ctx=c.getContext('2d'), W=c.width,H=c.height; ctx.clearRect(0,0,W,H); ctx.fillStyle='#10141c'; ctx.fillRect(0,0,W,H); if(!nFrames)return;
+  var mx=1; frameIndex.forEach(function(f){if(f.error_m!=null&&f.error_m>mx)mx=f.error_m;}); ctx.fillStyle='#7a8aa5'; ctx.font='10px monospace'; ctx.fillText(mx.toFixed(0)+'m',4,11);
+  ctx.strokeStyle='#00e5ff'; ctx.beginPath(); var started=false; frameIndex.forEach(function(f,i){if(f.error_m==null){started=false;return;} var x=i/(Math.max(1,nFrames-1))*(W-12)+8, y=H-5-(f.error_m/mx)*(H-18); if(!started){ctx.moveTo(x,y);started=true;}else ctx.lineTo(x,y);}); ctx.stroke();
+  var cx=curIndex/(Math.max(1,nFrames-1))*(W-12)+8; ctx.strokeStyle='#fff'; ctx.beginPath(); ctx.moveTo(cx,0); ctx.lineTo(cx,H); ctx.stroke();
+}
+function showFrame(i){ if(!nFrames)return; curIndex=Math.max(0,Math.min(nFrames-1,Number(i)||0)); $('scrubber').value=curIndex; drawScheduleStrip(); drawErrorCurve(); drawEvent(frameIndex[curIndex]); maybeLoadFullEvent(curIndex); }
+function maybeLoadFullEvent(i){
+  // Replay responses ship compact events (no b64 debug images); fetch the full
+  // event for the displayed frame on demand so the match-viz panels still work.
+  var ev=frameIndex[i];
+  if(liveActive||!currentRun||!ev||ev._full||ev._fullPending)return;
+  ev._fullPending=true;
+  fetch('/api/datatest/replay_event?run='+encodeURIComponent(currentRun)+'&i='+i).then(function(r){return r.json();}).then(function(d){
+    var cur=frameIndex[i]; if(!cur)return; cur._fullPending=false;
+    if(d&&d.event){
+      var full=d.event;
+      if(full.matcher_debug)cur.matcher_debug=full.matcher_debug;
+      if(full.camera_frame_b64){cur.camera_frame_b64=full.camera_frame_b64;cur.camera_frame_format=full.camera_frame_format;}
+      cur._full=true;
+      if(i===curIndex)drawEvent(cur);
+    }
+  }).catch(function(){var cur=frameIndex[i]; if(cur)cur._fullPending=false;});
+}
+function playbackDelayMs(){
+  var sp=Number($('speed-select').value)||1, fps=Number($('play-fps').value)||4;
+  fps=Math.max(0.2,Math.min(60,fps));
+  return (1000/fps)/sp;
+}
+function cameraDelayMs(){
+  var fps=Number($('camera-fps').value)||4;
+  fps=Math.max(0.2,Math.min(60,fps));
+  return 1000/fps;
+}
+function onScrub(v){ stopPlay(); stopLiveDisplay(); stopCameraStream(false); showFrame(Number(v)); } function seekTo(i){ stopPlay(); stopLiveDisplay(); stopCameraStream(false); showFrame(i); } function step(d){ stopPlay(); stopLiveDisplay(); stopCameraStream(false); showFrame(curIndex+d); }
+function togglePlay(){ playing?stopPlay():startPlay(); } function startPlay(){ if(!nFrames)return; stopLiveDisplay(); stopCameraStream(false); playing=true; $('btn-play').textContent='Pause'; tickPlay(); } function stopPlay(){ playing=false; if(playTimer){clearTimeout(playTimer);playTimer=null;} $('btn-play').textContent='Play'; }
+function tickPlay(){
+  if(!playing)return;
+  if(curIndex>=nFrames-1){stopPlay();return;}
+  showFrame(curIndex+1);
+  playTimer=setTimeout(tickPlay,playbackDelayMs());
+}
+
+function stopCameraTimer(){
+  if(cameraTimer){clearTimeout(cameraTimer);cameraTimer=null;}
+}
+function cameraFrameUrl(i){
+  var ev=frameIndex[i];
+  if(!ev||!ev.frame_url)return null;
+  return ev.frame_url+'&_='+i;
+}
+async function startCameraStream(){
+  if(liveActive){setRunStatus('Stop the running flight before starting raw camera stream.','warn');return;}
+  var d=await inspectDataset();
+  if(!d)return;
+  stopPlay();
+  stopCameraTimer();
+  cameraStreamToken++;
+  cameraLoading=false;
+  cameraStreamActive=true;
+  cameraStreamPaused=false;
+  $('camera-pause-btn').textContent='Pause Camera';
+  applyDataset(d,d._events,null,null,d.dataset+' / '+d.sequence_id,'camera stream');
+  $('ld-path').textContent='raw dataset frames only';
+  setRunStatus('camera stream: running @ '+(Number($('camera-fps').value)||4)+' FPS target');
+  tickCameraStream();
+}
+function pauseCameraStream(){
+  if(!cameraStreamActive)return;
+  cameraStreamPaused=!cameraStreamPaused;
+  $('camera-pause-btn').textContent=cameraStreamPaused?'Resume Camera':'Pause Camera';
+  setRunStatus('camera stream: '+(cameraStreamPaused?'paused':'running @ '+(Number($('camera-fps').value)||4)+' FPS target'));
+  if(!cameraStreamPaused)tickCameraStream();
+}
+function stopCameraStream(reset){
+  stopCameraTimer();
+  cameraStreamToken++;
+  cameraLoading=false;
+  if(cameraStreamActive||cameraStreamPaused){
+    cameraStreamActive=false;
+    cameraStreamPaused=false;
+    $('camera-pause-btn').textContent='Pause Camera';
+    setRunStatus('camera stream: stopped');
+    if(reset!==false&&nFrames)showFrame(0);
+  }
+}
+function tickCameraStream(){
+  stopCameraTimer();
+  if(!cameraStreamActive||cameraStreamPaused||cameraLoading)return;
+  if(curIndex>=nFrames-1){stopCameraStream(false);return;}
+  var next=curIndex+1, token=cameraStreamToken, started=performance.now(), url=cameraFrameUrl(next);
+  if(!url){
+    showFrame(next);
+    cameraTimer=setTimeout(tickCameraStream,cameraDelayMs());
+    return;
+  }
+  cameraLoading=true;
+  var img=new Image();
+  function finish(ok){
+    if(token!==cameraStreamToken)return;
+    cameraLoading=false;
+    if(!cameraStreamActive||cameraStreamPaused)return;
+    if(ok)showFrame(next);
+    var wait=Math.max(0,cameraDelayMs()-(performance.now()-started));
+    cameraTimer=setTimeout(tickCameraStream,wait);
+  }
+  img.onload=function(){finish(true);};
+  img.onerror=function(){finish(false);};
+  img.src=url;
+}
+
+function applyDataset(d, events, tileUrl, zoom, sourceLabel, modeLabel){
+  stopPlay(); stopLiveDisplay(); frameIndex=events; nFrames=events.length; curIndex=0;
+  routeIndex=d._routeEvents||events;
+  currentBbox=d.bbox || currentBbox;
+  $('ld-source').textContent=sourceLabel; $('ld-frames').textContent=nFrames; $('ld-mode').textContent=modeLabel||'-';
+  $('ld-cep').textContent=(d.cep50_m==null?'-':fmtMeters(d.cep50_m))+' / '+(d.cep90_m==null?'-':fmtMeters(d.cep90_m));
+  $('ld-path').textContent=d.run||'-'; setupMap(d.bbox,tileUrl,zoom); $('scrubber').max=Math.max(0,nFrames-1); showFrame(0);
+}
+async function inspectDataset(){
+  if(!DS||!PART)return null;
+  var d=await (await fetch('/api/datatest/inspect?dataset='+encodeURIComponent(DS)+'&seq='+encodeURIComponent(PART))).json();
+  if(d.error){setRunStatus(d.error,'error');return null;}
+  d._events=(d.points||[]).map(function(p){return normalizeInspectPoint(p,d.n_frames||0);});
+  d._routeEvents=d._events;
+  return d;
+}
+async function loadDatasetRoute(dataset, seq){
+  var d=await (await fetch('/api/datatest/inspect?dataset='+encodeURIComponent(dataset)+'&seq='+encodeURIComponent(seq))).json();
+  if(d.error)return;
+  routeIndex=(d.points||[]).map(function(p){return normalizeInspectPoint(p,d.n_frames||0);});
+  drawFullRoute();
+}
+async function startInputPreview(){
+  var d=await inspectDataset();
+  if(!d||!liveActive)return;
+  liveInputPreview=true;
+  applyDataset(d,d._events,null,null,d.dataset+' / '+d.sequence_id,'camera input preview');
+  $('ld-path').textContent='waiting for backend frames';
+  $('frame-label').textContent='camera input ready; waiting for backend frame 1';
+}
+function bboxFromEvents(events){
+  var pts=events.map(function(e){return e.true_position;}).filter(Boolean);
+  if(!pts.length)return null;
+  var lats=pts.map(function(p){return p.lat;}), lons=pts.map(function(p){return p.lon;});
+  var latMin=Math.min.apply(null,lats), latMax=Math.max.apply(null,lats), lonMin=Math.min.apply(null,lons), lonMax=Math.max.apply(null,lons);
+  var padLat=Math.max(0.002,(latMax-latMin)*0.25), padLon=Math.max(0.002,(lonMax-lonMin)*0.25);
+  return [latMin-padLat, latMax+padLat, lonMin-padLon, lonMax+padLon];
+}
+function startLiveView(){
+  stopPlay();
+  stopLiveDisplay();
+  stopCameraStream(false);
+  liveActive=true;
+  liveInputPreview=false;
+  frameIndex=[]; nFrames=0; curIndex=0; liveNext=0;
+  $('ld-source').textContent=(DS||'-')+' / '+(PART||'-');
+  $('ld-frames').textContent='0';
+  $('ld-mode').textContent=$('r-mode').value+' live';
+  $('ld-cep').textContent='- / -';
+  $('ld-path').textContent='running...';
+  if(currentBbox) setupMap(currentBbox,null,null);
+  $('frame-label').textContent='waiting for first live frame...';
+  startInputPreview();
+  if(livePoll) clearInterval(livePoll);
+  livePoll=setInterval(pollLive,700);
+  pollLive();
+}
+function stopLivePoll(){
+  if(livePoll){clearInterval(livePoll);livePoll=null;}
+}
+function stopLiveDisplay(){
+  if(liveDisplayTimer){clearTimeout(liveDisplayTimer);liveDisplayTimer=null;}
+}
+function scheduleLiveDisplay(delay){
+  if(liveDisplayTimer||!nFrames)return;
+  liveDisplayTimer=setTimeout(tickLiveDisplay,delay==null?playbackDelayMs():delay);
+}
+function tickLiveDisplay(){
+  liveDisplayTimer=null;
+  if(!nFrames)return;
+  if(curIndex<nFrames-1){
+    showFrame(curIndex+1);
+    scheduleLiveDisplay();
+  }
+}
+function updateRunControls(state){
+  state=state||{};
+  var status=state.status||'idle';
+  var running=status==='running';
+  var active=running||status==='stopping';
+  var paused=!!state.paused;
+  var stopping=!!state.stop_requested || /stopping|stop requested/i.test(state.message||'');
+  $('runbtn').disabled=active;
+  $('pause-run-btn').disabled=!running||paused||stopping;
+  $('resume-run-btn').disabled=!running||!paused||stopping;
+  $('stop-run-btn').disabled=!active||stopping;
+}
+function pollLive(){
+  fetch('/api/datatest/run/live?since='+liveNext).then(function(r){return r.json();}).then(function(d){
+    setRunStatus('run: '+d.status+(d.message?' - '+d.message:''));
+    updateRunControls(d);
+    var events=(d.events||[]).map(normalizeLiveEvent);
+    if(events.length){
+      var hadFrames=nFrames>0;
+      if(liveInputPreview){
+        stopPlay();
+        stopLiveDisplay();
+        frameIndex=[]; nFrames=0; curIndex=0;
+        hadFrames=false;
+        liveInputPreview=false;
+      }
+      events.forEach(function(ev){frameIndex.push(ev);});
+      liveNext=d.next==null?frameIndex.length:d.next;
+      nFrames=frameIndex.length;
+      if(d.latest_event){
+        var li=liveNext-1;
+        if(li>=0&&li<frameIndex.length){
+          var fe=normalizeLiveEvent(d.latest_event);
+          if(frameIndex[li]&&frameIndex[li].frame_url&&!fe.frame_url)fe.frame_url=frameIndex[li].frame_url;
+          frameIndex[li]=fe;
+        }
+      }
+      if(!map){
+        var liveBbox=currentBbox||bboxFromEvents(frameIndex);
+        if(liveBbox)setupMap(liveBbox,null,null);
+      }
+      $('ld-frames').textContent=nFrames;
+      $('ld-path').textContent=d.run||'running...';
+      $('scrubber').max=Math.max(0,nFrames-1);
+      if(!hadFrames)showFrame(0);
+      scheduleLiveDisplay();
+    }
+    if(d.metrics){
+      $('ld-cep').textContent=(d.metrics.cep50_m==null?'-':fmtMeters(d.metrics.cep50_m))+' / '+(d.metrics.cep90_m==null?'-':fmtMeters(d.metrics.cep90_m));
+    }
+    if(d.status==='done'||d.status==='error'||d.status==='stopped'){
+      stopLivePoll();
+      liveActive=false;
+      updateRunControls(d);
+      fillRuns();
+      if(!frameIndex.length&&d.run)loadRun(d.run);
+      else scheduleLiveDisplay();
+    }
   }).catch(function(){});
 }
-$('runbtn').onclick=function(){
-  if(!DS||!PART){$('run-status').textContent='select a dataset/part first';return;}
-  const body={dataset:DS,seq:PART,mode:$('r-mode').value,matcher:$('r-matcher').value,
-    use_gate:$('r-gate').checked,lightglue_verify:$('r-verify').checked};
-  const mf=$('r-maxframes').value; if(mf) body.max_frames=parseInt(mf);
-  $('runbtn').disabled=true; $('run-status').textContent='starting…';
-  fetch('/api/datatest/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
-    .then(function(r){return r.json();}).then(function(d){
-      if(d.error){$('run-status').textContent=d.error;$('runbtn').disabled=false;return;}
-      if(runPoll)clearInterval(runPoll); runPoll=setInterval(pollRun,2000); pollRun();});
-};
-$('mode').onchange=function(){setMode($('mode').value);};
-$('play').onclick=function(){timer?stop():play();};
-$('speed').onchange=function(){if(timer){stop();play();}};
-setMode('inspect');
-// Resume status polling if a run is already in progress (e.g. after a reload).
+async function loadInspect(){
+  if(liveActive)return;
+  var d=await inspectDataset();
+  if(liveActive)return;
+  if(!d)return;
+  applyDataset(d,d._events,null,null,d.dataset+' / '+d.sequence_id,'inspect');
+  addLog('info','loaded inspect data: '+d.dataset+' / '+d.sequence_id+' ('+d.n_frames+' frames)');
+}
+async function loadRun(run){
+  currentRun=run; var d=await (await fetch('/api/datatest/replay?run='+encodeURIComponent(run))).json();
+  if(d.error){setRunStatus(d.error,'error');return;}
+  var events=(d.points||[]).map(function(p){return normalizeReplayPoint(p,d.n_frames||0,run);});
+  applyDataset(d,events,'/datatest/tiles/'+encodeURIComponent(run)+'/{z}/{x}/{y}.png',d.zoom,d.dataset+' / '+d.sequence_id,d.mode||'replay');
+  loadDatasetRoute(d.dataset,d.sequence_id);
+  document.querySelectorAll('.run-card').forEach(function(n){n.classList.toggle('active',n.dataset.run===run);});
+}
+async function fillParts(){
+  var r=await (await fetch('/api/datatest/parts?dataset='+encodeURIComponent(DS))).json(), sel=$('partsel'); sel.innerHTML='';
+  (r.parts||[]).forEach(function(p){var o=document.createElement('option'); o.value=p.sequence_id; o.textContent=p.sequence_id+' ('+p.n_frames+'f'+(p.has_map?'':', no map')+')'; sel.appendChild(o);});
+  PART=(r.parts&&r.parts.length)?r.parts[0].sequence_id:null; if(PART)loadInspect(); else setRunStatus(r.error||'no parts','warn');
+}
+async function fillDatasets(){
+  var r=await (await fetch('/api/datatest/datasets')).json(), sel=$('dssel'); sel.innerHTML='';
+  (r.datasets||[]).filter(function(d){return d.available;}).forEach(function(d){var o=document.createElement('option'); o.value=d.dataset; o.textContent=d.label; sel.appendChild(o);});
+  var sample=Array.from(sel.options).find(function(o){return o.value==='uav_visloc_sample';}); if(sample)sel.value='uav_visloc_sample';
+  DS=sel.value; sel.onchange=function(){DS=sel.value;fillParts();}; $('partsel').onchange=function(){PART=$('partsel').value;loadInspect();}; if(DS)fillParts();
+}
+async function fillRuns(){
+  var r={runs:[]}; try{r=await (await fetch('/api/datatest/runs')).json();}catch(e){}
+  var el=$('run-list'); if(!(r.runs||[]).length){el.innerHTML='<div class="muted">no DataTest runs yet</div>';return;}
+  el.innerHTML=(r.runs||[]).map(function(x){return '<div class="run-card" data-run="'+x.run+'" onclick="loadRun(this.dataset.run)"><div class="t">'+x.run+'</div><div class="m">'+(x.mode||'-')+' · '+(x.matcher||'-')+' · '+x.n_frames+'f · CEP50 '+(x.cep50_m==null?'-':Math.round(x.cep50_m)+'m')+(x.gated?' · gated':'')+'</div></div>';}).join('');
+}
+function pollRun(){
+  fetch('/api/datatest/run/status').then(function(r){return r.json();}).then(function(s){
+    setRunStatus('run: '+s.status+(s.message?' - '+s.message:''));
+    updateRunControls(s);
+    if(s.status==='done'){clearInterval(runPoll);runPoll=null;updateRunControls(s);}
+    else if(s.status==='error'||s.status==='stopped'){clearInterval(runPoll);runPoll=null;updateRunControls(s);}
+  }).catch(function(){});
+}
+function startRun(){
+  if(!DS||!PART){setRunStatus('select dataset/part first','warn');return;}
+  stopCameraStream(false);
+  var maxSearchRaw=$('r-max-search-radius').value;
+  var uncertRaw=$('r-low-rate-uncert').value;
+  var body={
+    dataset:DS,seq:PART,mode:$('r-mode').value,matcher:$('r-matcher').value,
+    reference_source:$('r-reference-source').value,
+    use_gate:$('r-gate').checked,gate_select:$('r-gate-select').value,lightglue_verify:$('r-verify').checked,
+    include_match_debug:$('r-lg-viz').checked,
+    query_preprocess:$('r-query-prep').checked,
+    search_radius_m:Number($('r-search-radius').value)||2000,
+    top_k:Math.max(1,Number($('r-topk').value)||10),
+    high_rate_backend:$('r-hr-backend').value,
+    high_rate_match_interval:Math.max(1,Number($('r-hr-interval').value)||5),
+    fusion_gate_k:Number($('r-fusion-gate-k').value)||8,
+    low_rate_every_n:Math.max(1,Number($('r-low-rate-n').value)||5),
+    low_rate_run_on_loss:$('r-low-rate-on-loss').checked
+  };
+  if(maxSearchRaw!==''&&!isNaN(Number(maxSearchRaw)))body.max_search_radius_m=Number(maxSearchRaw);
+  if(uncertRaw!==''&&!isNaN(Number(uncertRaw)))body.low_rate_uncertainty_m=Number(uncertRaw);
+  var hrGsd=$('r-hr-gsd').value; if(hrGsd!==''&&!isNaN(Number(hrGsd)))body.high_rate_gsd_m=Number(hrGsd);
+  var mf=$('r-maxframes').value; if(mf)body.max_frames=parseInt(mf);
+  updateRunControls({status:'running',paused:false,message:'starting...'}); setRunStatus('starting...');
+  startLiveView();
+  fetch('/api/datatest/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(r){return r.json();}).then(function(d){if(d.error){setRunStatus(d.error,'error');updateRunControls({status:'error'});stopLivePoll();stopPlay();liveActive=false;liveInputPreview=false;return;} updateRunControls(d); addLog('info','DataTest run requested: '+body.mode+' / '+body.matcher); if(runPoll)clearInterval(runPoll); runPoll=setInterval(pollRun,2000); pollRun();});
+}
+function postRunControl(action){
+  fetch('/api/datatest/run/'+action,{method:'POST'}).then(function(r){return r.json();}).then(function(d){
+    if(d.error)setRunStatus(d.error,'error');
+    else {updateRunControls(d); addLog('info','run control: '+action);}
+    pollRun();
+  }).catch(function(e){setRunStatus(String(e),'error');});
+}
+function bindProjectionToggles(){
+  var ids=[['show-footprint','footprint'],['show-est-footprint','estFootprint'],['show-search-area','searchArea'],['show-candidates','candidates']];
+  ids.forEach(function(pair){
+    var el=$(pair[0]); if(!el)return;
+    el.onchange=function(){showProj[pair[1]]=el.checked; if(nFrames)showFrame(curIndex);};
+  });
+}
+function setPanelEnabled(id,enabled){
+  var panel=$(id);
+  if(!panel)return;
+  panel.classList.toggle('inactive',!enabled);
+  panel.querySelectorAll('input,select,button').forEach(function(el){el.disabled=!enabled;});
+}
+function syncModeControls(){
+  var mode=$('r-mode').value;
+  var lrTitle=$('low-rate-title'), lrNote=$('low-rate-note');
+  if(mode==='high_rate'){
+    if(lrTitle)lrTitle.textContent='Low-Rate Seed Params';
+    if(lrNote)lrNote.textContent='High-rate only uses these once for the initial seed/fix. After that, high-rate tracks frame-to-frame.';
+  }else if(mode==='fusion'){
+    if(lrTitle)lrTitle.textContent='Low-Rate Correction Params';
+    if(lrNote)lrNote.textContent='Fusion uses these for the initial seed and periodic low-rate corrections.';
+  }else{
+    if(lrTitle)lrTitle.textContent='Low-Rate Params';
+    if(lrNote)lrNote.textContent='Low-rate only uses these on every frame.';
+  }
+  setPanelEnabled('high-rate-panel',mode==='high_rate'||mode==='fusion');
+  var fusionPanel=$('fusion-params-panel');
+  if(!fusionPanel)return;
+  var anyActive=false;
+  fusionPanel.querySelectorAll('[data-mode-field]').forEach(function(row){
+    var modes=(row.getAttribute('data-mode-field')||'').split(/\s+/);
+    var active=modes.indexOf(mode)>=0;
+    anyActive=anyActive||active;
+    row.classList.toggle('inactive',!active);
+    row.querySelectorAll('input,select,button').forEach(function(el){el.disabled=!active;});
+  });
+  fusionPanel.classList.toggle('inactive',!anyActive);
+}
+var panelTopZ=900;
+var PANEL_POS_KEY='atlasDataTestPanelPos:';
+function panelParent(panel){
+  return panel.offsetParent || document.body;
+}
+function applyPanelPos(panel,left,top){
+  panel.style.left=left+'px';
+  panel.style.top=top+'px';
+  panel.style.right='auto';
+  panel.style.bottom='auto';
+}
+function loadPanelPos(id){
+  try{return JSON.parse(localStorage.getItem(PANEL_POS_KEY+id)||'null');}catch(e){return null;}
+}
+function savePanelPos(id,left,top){
+  try{localStorage.setItem(PANEL_POS_KEY+id,JSON.stringify({left:left,top:top}));}catch(e){}
+}
+function clearPanelPos(panel){
+  try{localStorage.removeItem(PANEL_POS_KEY+panel.id);}catch(e){}
+  panel.style.left=''; panel.style.top=''; panel.style.right=''; panel.style.bottom='';
+}
+function clampPanel(panel,left,top){
+  var margin=18, parent=panelParent(panel), vw=parent.clientWidth, vh=parent.clientHeight;
+  var minLeft=margin-panel.offsetWidth, maxLeft=vw-margin;
+  var minTop=0, maxTop=vh-margin;
+  return {left:Math.min(maxLeft,Math.max(minLeft,left)), top:Math.min(maxTop,Math.max(minTop,top))};
+}
+function makePanelDraggable(panel,handle){
+  var saved=loadPanelPos(panel.id);
+  if(saved){var c=clampPanel(panel,saved.left,saved.top); applyPanelPos(panel,c.left,c.top);}
+  handle.addEventListener('pointerdown',function(e){
+    if(e.target.closest('.panel-collapse'))return;
+    if(e.button)return;
+    e.preventDefault();
+    var rect=panel.getBoundingClientRect(), parentRect=panelParent(panel).getBoundingClientRect();
+    var startX=e.clientX, startY=e.clientY, origL=rect.left-parentRect.left, origT=rect.top-parentRect.top;
+    applyPanelPos(panel,origL,origT);
+    panel.style.zIndex=++panelTopZ; panel.classList.add('dragging');
+    handle.setPointerCapture(e.pointerId);
+    function move(ev){var c=clampPanel(panel,origL+(ev.clientX-startX),origT+(ev.clientY-startY)); applyPanelPos(panel,c.left,c.top);}
+    function up(){
+      panel.classList.remove('dragging');
+      savePanelPos(panel.id,parseFloat(panel.style.left)||0,parseFloat(panel.style.top)||0);
+      handle.removeEventListener('pointermove',move);
+      handle.removeEventListener('pointerup',up);
+    }
+    handle.addEventListener('pointermove',move);
+    handle.addEventListener('pointerup',up);
+  });
+  handle.addEventListener('dblclick',function(e){if(e.target.closest('.panel-collapse'))return; clearPanelPos(panel);});
+}
+function makeOverlayPanelsInteractive(){
+  document.querySelectorAll('.overlay-panel').forEach(function(panel){
+    if(panel.dataset.ready==='1')return;
+    panel.dataset.ready='1';
+    var h=panel.querySelector('h3');
+    var body=document.createElement('div'); body.className='panel-body';
+    while(panel.firstChild){body.appendChild(panel.firstChild);}
+    var title=document.createElement('div'); title.className='panel-title';
+    var titleText=document.createElement('h3'); titleText.textContent=h?h.textContent:(panel.id||'Panel');
+    var button=document.createElement('button'); button.className='panel-collapse'; button.textContent=panel.classList.contains('collapsed')?'+':'-';
+    button.onclick=function(){panel.classList.toggle('collapsed'); button.textContent=panel.classList.contains('collapsed')?'+':'-';};
+    if(h&&h.parentNode)h.parentNode.removeChild(h);
+    title.appendChild(titleText); title.appendChild(button);
+    panel.appendChild(title); panel.appendChild(body);
+    makePanelDraggable(panel,title);
+  });
+}
+$('runbtn').onclick=startRun;
+$('r-mode').onchange=syncModeControls;
+$('camera-start-btn').onclick=startCameraStream; $('camera-pause-btn').onclick=pauseCameraStream; $('camera-stop-btn').onclick=function(){stopCameraStream(true);};
+$('pause-run-btn').onclick=function(){postRunControl('pause');}; $('resume-run-btn').onclick=function(){postRunControl('resume');}; $('stop-run-btn').onclick=function(){postRunControl('stop');}; $('refresh-runs').onclick=fillRuns;
+$('log-clear-btn').onclick=function(){var list=$('log-list'); if(list)list.innerHTML=''; addLog('info','logs cleared');};
+bindProjectionToggles();
+makeOverlayPanelsInteractive();
+syncModeControls();
+updateRunControls({status:'idle'});
+document.addEventListener('keydown',function(e){var t=(e.target.tagName||'').toLowerCase(); if(t==='input'||t==='select')return; if(e.code==='Space'){e.preventDefault();togglePlay();} else if(e.code==='ArrowRight'){e.preventDefault();step(1);} else if(e.code==='ArrowLeft'){e.preventDefault();step(-1);}});
+window.addEventListener('resize',function(){drawScheduleStrip();drawErrorCurve();});
+fillDatasets(); fillRuns();
 fetch('/api/datatest/run/status').then(function(r){return r.json();}).then(function(s){
-  if(s.status==='running'){$('runbtn').disabled=true;runPoll=setInterval(pollRun,2000);pollRun();}}).catch(function(){});
-</script></body></html>""").replace("__NAV__", _nav_bar_html("datatest"))
+  updateRunControls(s);
+  if(s.status==='running'){
+    liveActive=true;
+    $('runbtn').disabled=true;
+    $('ld-source').textContent='running DataTest';
+    $('ld-mode').textContent='live';
+    $('frame-label').textContent='waiting for live frames...';
+    runPoll=setInterval(pollRun,2000);runPoll();
+    if(livePoll)clearInterval(livePoll); livePoll=setInterval(pollLive,700); pollLive();
+  } else if(s.status==='done' && s.run) {
+    loadRun(s.run);
+  }
+}).catch(function(){});
+</script>
+</body>
+</html>"""
 
 
 def make_html(db_path: str) -> str:
@@ -5779,6 +6754,17 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
             self._json_response(data, code)
             return
 
+        if parsed.path == "/api/datatest/replay_event":
+            params = parse_qs(parsed.query)
+            run = params.get("run", [""])[0]
+            try:
+                i = int(params.get("i", ["-1"])[0])
+            except ValueError:
+                i = -1
+            data, code = datatest_replay_event_response(run, i)
+            self._json_response(data, code)
+            return
+
         # DataTest dataset/part selectors + raw inspect (no matching).
         if parsed.path == "/api/datatest/datasets":
             from vns.datatest.inspect import list_datasets
@@ -5802,6 +6788,15 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/datatest/run/status":
             self._json_response(datatest_run_session.state())
+            return
+
+        if parsed.path == "/api/datatest/run/live":
+            params = parse_qs(parsed.query)
+            try:
+                since = int(params.get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            self._json_response(datatest_run_session.live(since))
             return
 
         # Raw drone photo of a part (inspect-replay camera): /datatest/rawframe?dataset=&seq=&i=
@@ -5950,6 +6945,21 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
         if parsed.path == "/api/datatest/run":
             payload = self._read_json_body()
             data, code = datatest_run_session.start(payload)
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/datatest/run/pause":
+            data, code = datatest_run_session.pause()
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/datatest/run/resume":
+            data, code = datatest_run_session.resume()
+            self._json_response(data, code)
+            return
+
+        if parsed.path == "/api/datatest/run/stop":
+            data, code = datatest_run_session.stop()
             self._json_response(data, code)
             return
 
