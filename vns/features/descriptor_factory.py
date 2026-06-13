@@ -39,6 +39,28 @@ def build_descriptor_extractor(cfg: dict[str, Any]):
             batch_size=batch_size,
         )
 
+    if backbone in {"game4loc", "sample4geo"}:
+        from vns.features.cvgl_extractor import TimmGlobalExtractor
+
+        return TimmGlobalExtractor(
+            model_name=model_name,
+            checkpoint_path=feat_cfg.get("checkpoint"),
+            device=device,
+            batch_size=batch_size,
+            input_size=int(feat_cfg.get("input_size", 384)),
+            backbone_tag=backbone,
+        )
+
+    if backbone == "anyloc":
+        from vns.features.cvgl_extractor import AnyLocVladExtractor
+
+        return AnyLocVladExtractor(
+            vocabulary_path=feat_cfg.get("checkpoint"),
+            model_name=model_name,
+            device=device,
+            input_size=int(feat_cfg.get("input_size", 320)),
+        )
+
     raise ValueError(
         f"Unsupported descriptor pipeline: backbone={backbone!r}, descriptor={descriptor!r}"
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -156,19 +157,32 @@ def extract_tile_features(
     embeddings = extractor.extract_files(image_paths, progress=True)
 
     metadata = getattr(extractor, "metadata", None)
+    embedding_dim = int(embeddings.shape[1])
     store.save(embeddings, tile_ids, overwrite=options.overwrite, metadata=metadata)
     db.mark_features_extracted_bulk(tile_ids)
 
     logger.info(
         "Done. Stored %d embeddings (dim=%d) -> %s",
         len(tile_ids),
-        embeddings.shape[1],
+        embedding_dim,
         store_path,
     )
+    close = getattr(extractor, "close", None)
+    if callable(close):
+        close()
+    del extractor, embeddings
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        logger.debug("Could not release CUDA feature-extraction cache", exc_info=True)
     return FeatureExtractionResult(
         store_path=store_path,
         tile_count=len(tile_ids),
-        embedding_dim=int(embeddings.shape[1]),
+        embedding_dim=embedding_dim,
         skipped=False,
     )
 
@@ -287,6 +301,28 @@ def build_descriptor_extractor(
             codebook_path=Path(vlad_cfg.get("codebook_path", "data/vlad/dinov3_sat493m_k64.npy")),
             random_state=int(vlad_cfg.get("random_state", 0)),
             max_codebook_descriptors=int(vlad_cfg.get("max_descriptors", 100_000)),
+        )
+
+    if backbone in {"game4loc", "sample4geo"}:
+        from vns.features.cvgl_extractor import TimmGlobalExtractor
+
+        return TimmGlobalExtractor(
+            model_name=model_name,
+            checkpoint_path=feat_cfg.get("checkpoint"),
+            device=device,
+            batch_size=batch_size,
+            input_size=int(feat_cfg.get("input_size", 384)),
+            backbone_tag=backbone,
+        )
+
+    if backbone == "anyloc":
+        from vns.features.cvgl_extractor import AnyLocVladExtractor
+
+        return AnyLocVladExtractor(
+            vocabulary_path=feat_cfg.get("checkpoint"),
+            model_name=model_name,
+            device=device,
+            input_size=int(feat_cfg.get("input_size", 320)),
         )
 
     raise DatasetPreparationError(
