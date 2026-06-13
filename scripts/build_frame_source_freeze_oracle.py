@@ -131,7 +131,7 @@ def run_freeze_flight(tmp_path: Path) -> list[dict[str, Any]]:
         route_until_complete=True,
         mosaic_cache_dir=tmp_path,
     )
-    result = TestFlightRunner(options).run()
+    result = TestFlightRunner(options.to_run_config()).run()
     return [reduce_event(event.to_dict()) for event in result.events]
 
 

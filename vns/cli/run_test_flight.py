@@ -218,7 +218,7 @@ def main(argv: list[str] | None = None) -> None:
             low_rate_every_n=args.low_rate_every_n,
             low_rate_uncertainty_m=args.low_rate_uncertainty_m,
             low_rate_run_on_loss=not args.no_low_rate_run_on_loss,
-        )
+        ).to_run_config()
     ).run()
 
     result.save_json(args.json, include_frames=args.include_frames)

@@ -283,7 +283,7 @@ def run_flight_compare_benchmark(
             verify_max_candidates=options.verify_max_candidates,
             match_gsd=options.match_gsd,
         )
-        return TestFlightRunner(flight_options).run()
+        return TestFlightRunner(flight_options.to_run_config()).run()
 
     cases: list[BenchmarkCaseResult] = []
     per_route: dict[str, Any] = {}

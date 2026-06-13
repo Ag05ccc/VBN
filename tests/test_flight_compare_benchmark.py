@@ -188,18 +188,24 @@ def test_run_flight_compare_aggregates_multiroute(tmp_path: Path, monkeypatch) -
         def __init__(self, **kw):
             self.__dict__.update(kw)
 
+        def to_run_config(self):
+            # flight_compare now hands the runner a grouped RunConfig.
+            from vns.runtime.run_config import RunConfig
+
+            return RunConfig.from_options(self)
+
     class FakeResult:
         def __init__(self, events):
             self.events = events
             self.elapsed_s = 1.0
 
     class FakeRunner:
-        def __init__(self, options):
-            self.options = options
+        def __init__(self, run_config):
+            self.run_config = run_config
 
         def run(self):
-            verify = self.options.lightglue_verify
-            bad = abs(self.options.route_waypoints[0][0] - 39.50) < 1e-6
+            verify = self.run_config.low_rate.lightglue_verify
+            bad = abs(self.run_config.sim.route_waypoints[0][0] - 39.50) < 1e-6
             if not verify:
                 return FakeResult([_event("accepted", 500.0) for _ in range(5)])  # raw false-locks
             err = 400.0 if bad else 5.0  # bad route: cep90 gate fails; good route: passes
