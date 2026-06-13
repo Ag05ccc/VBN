@@ -486,7 +486,9 @@ class AtlasTestFlightSession:
             self.latest_event = None
 
         self._set_module("test_flight_runner", "initializing", "Constructing VBN runtime")
-        runner = TestFlightRunner(options)
+        # Hand the runner the grouped RunConfig. _options_for_route stays the flat
+        # dict-driven builder (the ergonomic shim); grouping happens in one place.
+        runner = TestFlightRunner(options.to_run_config())
 
         jsonl_path: Path | None = None
         jsonl_file = None
