@@ -48,6 +48,12 @@ class ReferenceDB:
     bbox: Bbox
     n_tiles: int
     reference_source: str = "dataset_ortho"
+    # Optional finer-resolution mosaic the LightGlue verifier renders from when
+    # ``cfg.verify_fine_zoom`` is on (built from the dataset's full-res ortho at
+    # ``cfg.verify_reference_zoom``). None when fine-zoom verify is off or the
+    # finer reference is unavailable (e.g. atlas_esri without a finer download).
+    verify_mosaic: Any = None
+    verify_zoom: int | None = None
 
 
 def bbox_from_sequence(sequence: Any) -> Bbox:
@@ -101,6 +107,90 @@ def _bbox_from_map_filename(map_path: Path) -> Bbox | None:
     if not (lat_max > lat_min and lon_max > lon_min):
         return None
     return (lat_min, lat_max, lon_min, lon_max)
+
+
+def _resolve_verify_zoom(cfg: DataTestConfig) -> int:
+    """Finer zoom the verifier renders from. Defaults to ``zoom + 2`` (~4x finer GSD)."""
+    if cfg.verify_reference_zoom is not None:
+        return int(cfg.verify_reference_zoom)
+    return int(cfg.zoom) + 2
+
+
+def build_verify_mosaic(cfg: DataTestConfig, sequence: Any, bbox: Bbox) -> tuple[Any, int] | None:
+    """Build (or reuse cached) the FINER reference mosaic for the verify gate.
+
+    Re-tiles the dataset's own full-res ortho at ``verify_reference_zoom`` (default
+    ``zoom + 2``) into a SEPARATE tile dir + DB and stitches a finer mosaic. The
+    FAISS index is NOT rebuilt -- retrieval stays at the coarse ``zoom``; only the
+    verifier's LightGlue render uses this finer texture.
+
+    Returns ``(mosaic, verify_zoom)`` or ``None`` when unavailable:
+    - off (``cfg.verify_fine_zoom`` False),
+    - no finer texture to draw from for ``atlas_esri`` (only coarse tiles were
+      downloaded; a finer zoom must be downloaded first -- see docs),
+    - the finer zoom is not actually finer than retrieval.
+    """
+    if not cfg.verify_fine_zoom:
+        return None
+
+    verify_zoom = _resolve_verify_zoom(cfg)
+    if verify_zoom <= cfg.zoom:
+        logger.warning(
+            "verify_fine_zoom: verify_reference_zoom=%d is not finer than retrieval "
+            "zoom=%d; skipping the finer mosaic (verifier uses the coarse mosaic).",
+            verify_zoom, cfg.zoom,
+        )
+        return None
+
+    if cfg.reference_source != "dataset_ortho" or sequence.satellite_map_path is None:
+        # atlas_esri ships only the coarse downloaded tiles; there is no native
+        # full-res ortho to re-tile finer. Documented limitation -- fall back.
+        logger.warning(
+            "verify_fine_zoom requested for reference_source=%r but no full-res "
+            "ortho is available to re-tile at z%d; verifier falls back to the "
+            "coarse mosaic. (For atlas_esri, download finer z%d tiles first.)",
+            cfg.reference_source, verify_zoom, verify_zoom,
+        )
+        return None
+
+    verify_tiles_dir = cfg.work_dir / f"verify_tiles_z{verify_zoom}"
+    verify_db_path = cfg.work_dir / f"verify_tile_db_z{verify_zoom}.sqlite"
+    verify_db = TileDatabase(verify_db_path)
+
+    need_tiles = cfg.rebuild or verify_db.count(zoom=verify_zoom) == 0
+    if need_tiles:
+        logger.info(
+            "Tiling FINER verify ortho %s at z%d ...",
+            sequence.satellite_map_path, verify_zoom,
+        )
+        n = ingest_ortho(
+            sequence.satellite_map_path,
+            bbox,
+            verify_zoom,
+            verify_db,
+            verify_tiles_dir,
+            subwindow=cfg.bbox_subwindow,
+        )
+        if n == 0:
+            logger.warning(
+                "verify_fine_zoom: ortho tiling at z%d produced 0 tiles; "
+                "verifier falls back to the coarse mosaic.",
+                verify_zoom,
+            )
+            return None
+    else:
+        logger.info(
+            "Reusing %d cached z%d verify tiles in %s",
+            verify_db.count(zoom=verify_zoom), verify_zoom, verify_db_path,
+        )
+
+    verify_mosaic = TileMosaic.build(verify_db, verify_zoom, bounds=bbox)
+    logger.info(
+        "Verify mosaic ready: z%d, %dx%d px, gsd=%.3f m/px (coarse retrieval z%d)",
+        verify_zoom, verify_mosaic.width, verify_mosaic.height,
+        verify_mosaic.gsd_m, cfg.zoom,
+    )
+    return verify_mosaic, verify_zoom
 
 
 def build_reference_db(cfg: DataTestConfig, sequence: Any) -> ReferenceDB:
@@ -178,6 +268,12 @@ def build_reference_db(cfg: DataTestConfig, sequence: Any) -> ReferenceDB:
 
     mosaic = TileMosaic.build(db, cfg.zoom, bounds=bbox)
 
+    # Optional finer reference for the fine-zoom verify gate (additive, default
+    # OFF). None unless cfg.verify_fine_zoom and a full-res ortho is available.
+    verify_built = build_verify_mosaic(cfg, sequence, bbox)
+    verify_mosaic = verify_built[0] if verify_built is not None else None
+    verify_zoom = verify_built[1] if verify_built is not None else None
+
     bundle = build_matcher_bundle(
         cfg_dict,
         mosaic,
@@ -195,9 +291,11 @@ def build_reference_db(cfg: DataTestConfig, sequence: Any) -> ReferenceDB:
             verify_min_inliers=cfg.verify_min_inliers,
             verify_min_score=cfg.verify_min_score,
             verify_fov_deg=cfg.fov_deg,
+            verify_fine_zoom=cfg.verify_fine_zoom,
             region_tag=f"{cfg.dataset}_{cfg.sequence_id or 'all'}",
             zoom_tag=cfg.zoom,
         ),
+        verify_mosaic=verify_mosaic,
     )
 
     return ReferenceDB(
@@ -208,4 +306,6 @@ def build_reference_db(cfg: DataTestConfig, sequence: Any) -> ReferenceDB:
         bbox=bbox,
         n_tiles=db.count(zoom=cfg.zoom),
         reference_source=cfg.reference_source,
+        verify_mosaic=verify_mosaic,
+        verify_zoom=verify_zoom,
     )

@@ -266,6 +266,11 @@ def run_datatest_pipeline(
         verify_min_score=cfg.verify_min_score,
         verify_search_radius_m=cfg.verify_search_radius_m,
         verify_max_candidates=cfg.verify_max_candidates,
+        verify_fine_zoom=cfg.verify_fine_zoom,
+        # Finer reference mosaic the verifier renders from (built by
+        # build_reference_db when cfg.verify_fine_zoom is on; None otherwise so the
+        # verifier uses the coarse retrieval mosaic).
+        verify_mosaic=refdb.verify_mosaic,
         match_gsd=cfg.match_gsd,
         high_rate_gsd_m=cfg.high_rate_gsd_m,
         use_gpu=True,

@@ -44,6 +44,14 @@ class MatcherFactoryOptions:
     verify_search_radius_m: float = 300.0
     verify_max_candidates: int = 5
     verify_fov_deg: float = 60.0
+    # Fine-zoom verify gate (additive, default OFF). When True, the LightGlue
+    # verifier renders each candidate from a FINER reference mosaic (passed as
+    # ``verify_mosaic`` to :func:`build_matcher_bundle`) instead of the coarse
+    # retrieval mosaic, so SuperPoint/LightGlue has enough texture to confirm or
+    # reject cross-domain (real drone vs satellite ortho) candidates. FAISS
+    # retrieval still uses the coarse mosaic; only the verify render changes.
+    # OFF -> the verifier matches against the coarse mosaic exactly as before.
+    verify_fine_zoom: bool = False
 
 
 @dataclass
@@ -79,15 +87,24 @@ def build_matcher_bundle(
     mosaic: Any,
     db: Any,
     options: MatcherFactoryOptions,
+    *,
+    verify_mosaic: Any = None,
 ) -> MatcherBundle:
-    """Create the requested matcher and any extractors, indexes, or caches it needs."""
+    """Create the requested matcher and any extractors, indexes, or caches it needs.
+
+    ``verify_mosaic`` is an OPTIONAL finer reference mosaic the LightGlue verifier
+    renders candidates from when ``options.verify_fine_zoom`` is set. It is only
+    consulted on the FAISS+verify path; when ``None`` (the default) the verifier
+    falls back to the coarse retrieval ``mosaic``, so the default path is
+    byte-identical to before.
+    """
     if options.template:
         return _build_template_matcher(mosaic, options)
     if options.patch:
         return _build_patch_matcher(cfg, mosaic, db, options)
     if options.lightglue:
         return _build_lightglue_matcher(cfg, mosaic, options)
-    return _build_faiss_matcher(cfg, mosaic, options)
+    return _build_faiss_matcher(cfg, mosaic, options, verify_mosaic=verify_mosaic)
 
 
 def _search_radius_or_none(radius_m: float) -> float | None:
@@ -229,6 +246,8 @@ def _build_faiss_matcher(
     cfg: dict[str, Any],
     mosaic: Any,
     options: MatcherFactoryOptions,
+    *,
+    verify_mosaic: Any = None,
 ) -> MatcherBundle:
     feat_cfg = cfg.get("features", {})
     backbone = str(feat_cfg.get("backbone", "dinov2"))
@@ -252,7 +271,25 @@ def _build_faiss_matcher(
     lightglue_matcher = None
     verifier = None
     if options.lightglue_verify:
-        lightglue_matcher, verifier = _build_lightglue_verifier(cfg, mosaic, options)
+        # Fine-zoom verify: render verify crops from the finer mosaic if one was
+        # supplied and the flag is on; otherwise the coarse retrieval mosaic.
+        verify_render_mosaic = mosaic
+        if options.verify_fine_zoom and verify_mosaic is not None:
+            verify_render_mosaic = verify_mosaic
+            logger.info(
+                "Fine-zoom verify ON: verifier renders from finer mosaic "
+                "(gsd=%.3f m/px) vs coarse retrieval mosaic (gsd=%.3f m/px)",
+                getattr(verify_mosaic, "gsd_m", float("nan")),
+                getattr(mosaic, "gsd_m", float("nan")),
+            )
+        elif options.verify_fine_zoom and verify_mosaic is None:
+            logger.warning(
+                "verify_fine_zoom requested but no finer mosaic available; "
+                "verifier falls back to the coarse retrieval mosaic."
+            )
+        lightglue_matcher, verifier = _build_lightglue_verifier(
+            cfg, verify_render_mosaic, options
+        )
 
     # Build the relocalizer ONCE (models already loaded above) so the runtime
     # drives a single localize() path. top_k is overridden per-frame from the

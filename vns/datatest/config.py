@@ -118,6 +118,18 @@ class DataTestConfig:
     verify_search_radius_m: float = 600.0
     verify_min_inliers: int = 8
     verify_min_score: float = 0.02
+    # Fine-zoom verify gate (ADDITIVE, default OFF). FAISS still RETRIEVES at the
+    # coarse ``zoom`` (footprint-matched), but each top candidate is VERIFIED by
+    # rendering it from a FINER reference so SuperPoint/LightGlue has enough
+    # texture to confirm/reject the cross-domain (real drone vs satellite ortho)
+    # candidate. The finer reference is the dataset's own full-res ortho re-tiled
+    # at ``verify_reference_zoom`` (defaults to ``zoom + 2``, ~4x finer GSD).
+    # OFF -> verifier matches against the coarse retrieval mosaic, unchanged.
+    # Only the ``dataset_ortho`` reference_source supports this (it ships the
+    # native full-res ortho); for ``atlas_esri`` the finer zoom must be DOWNLOADED
+    # first (see docs) and is otherwise a no-op fallback to the coarse mosaic.
+    verify_fine_zoom: bool = False
+    verify_reference_zoom: int | None = None
     # Derive a per-frame heading proxy from the GT TRACK (bearing between
     # consecutive frames) since UAV-VisLoc ships no clean compass yaw (Phi1/Phi2
     # are photogrammetric). Needed for the LightGlue-verify render to align with

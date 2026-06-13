@@ -112,6 +112,10 @@ class TestFlightOptions:
     verify_min_score: float = 0.02
     verify_search_radius_m: float = 300.0
     verify_max_candidates: int = 5
+    # Fine-zoom verify gate (additive, default OFF). Render verify crops from a
+    # finer mosaic (supplied via the DataTest seam ``verify_mosaic``) so LightGlue
+    # has enough texture to confirm/reject cross-domain candidates.
+    verify_fine_zoom: bool = False
     # Resample the map crop to the camera GSD before LightGlue matching (opt-in).
     match_gsd: bool = False
     # Route low-rate fixes through SimpleFusionEstimator (predict on sim motion,
@@ -190,6 +194,9 @@ class TestFlightOptions:
     external_trajectory: tuple = ()
     external_frame_source: Any = None
     cfg_override: Any = None
+    # Fine-zoom verify: a pre-built finer reference mosaic the verifier renders
+    # from. Default None -> coarse-mosaic verify (byte-identical default path).
+    verify_mosaic: Any = None
 
     def to_run_config(self) -> "RunConfig":
         """Group these flat options into the structured :class:`RunConfig`.
@@ -324,8 +331,10 @@ class TestFlightRunner:
                 verify_search_radius_m=low.verify_search_radius_m,
                 verify_max_candidates=low.verify_max_candidates,
                 verify_fov_deg=sim.fov_deg,
+                verify_fine_zoom=low.verify_fine_zoom,
                 match_gsd=low.match_gsd,
             ),
+            verify_mosaic=rc.datatest.verify_mosaic,
         )
         self.gate = self._build_gate()
         # --- Track-A wiring: build the (default-OFF) collaborators. None of these

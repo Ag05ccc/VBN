@@ -71,6 +71,7 @@ def test_round_trip_non_default_is_identity() -> None:
         top_k=7,
         lightglue_verify=True,
         verify_min_inliers=15,
+        verify_fine_zoom=True,
         use_fusion=True,
         fusion_gate_k=2.5,
         fix_min_margin=0.05,

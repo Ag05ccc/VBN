@@ -67,6 +67,10 @@ class LowRateConfig:
     verify_min_score: float = 0.02
     verify_search_radius_m: float = 300.0
     verify_max_candidates: int = 5
+    # Fine-zoom verify gate (additive, default OFF). When True AND a finer verify
+    # mosaic is supplied via the DataTest seam, the LightGlue verifier renders
+    # candidates from that finer reference instead of the coarse retrieval mosaic.
+    verify_fine_zoom: bool = False
     # Resample the map crop to the camera GSD before LightGlue matching (opt-in).
     match_gsd: bool = False
 
@@ -142,6 +146,11 @@ class DataTestSeamConfig:
     external_trajectory: tuple = ()
     external_frame_source: Any = None
     cfg_override: Any = None
+    # Optional finer reference mosaic for the fine-zoom verify gate. When set (and
+    # low_rate.verify_fine_zoom is on), the LightGlue verifier renders candidates
+    # from this finer mosaic; None -> the verifier uses the coarse retrieval
+    # mosaic, so the default path is byte-identical.
+    verify_mosaic: Any = None
 
 
 @dataclass(frozen=True)
