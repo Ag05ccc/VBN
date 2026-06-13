@@ -23,6 +23,14 @@ Atlas/data/
 # ─── Generated visual outputs ───────────────────────────────────────
 results/
 
+# ─── Vendored third-party research repos (own .git histories, GB-scale) ─
+# Game4Loc/GTA-UAV, AnyLoc, etc. Cloned for reference/fine-tuning, not source.
+third_party/
+
+# ─── Research scratch (B/F-series drivers, logs, JSON captures) ─────
+# Throwaway experiment harness. The lasting report is archived in docs/.
+tests/_artifacts/
+
 # ─── Atlas test-flight frame recordings (regenerated per run) ───────
 Atlas/recordings/
 
