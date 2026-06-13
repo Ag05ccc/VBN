@@ -146,5 +146,51 @@ class NavigationPipeline:
             schedule_reason=reason,
         )
 
+    def step_with_measurements(
+        self,
+        *,
+        timestamp_s: float,
+        high_rate: HighRateMeasurement | None = None,
+        low_rate: LowRateMeasurement | None = None,
+        ran_low_rate: bool = False,
+        schedule_reason: str = "",
+        frame_index: int | None = None,
+    ) -> PipelineStepResult:
+        """Run the fusion bookkeeping from *pre-computed* measurements.
+
+        This is the seam a runtime adopts when it must produce the measurements
+        itself (e.g. ``test_flight`` drives the absolute fix through the procedural
+        ``match_frame`` so it can also build the Atlas debug payload, which the
+        ``LowRateRelocalizerProtocol`` does not carry). The pipeline still owns the
+        predict-then-(optionally)-correct order and the fused state, so it is the
+        single composition root for the fusion state machine even though the
+        modules were invoked outside it.
+
+        - ``high_rate`` (when given) drives ``fusion.predict`` — the per-frame
+          coast/dead-reckon step.
+        - ``low_rate`` drives ``fusion.correct`` only when ``ran_low_rate`` — the
+          scheduler decision is made by the caller and passed in, so the caller's
+          own gating (margin gate, uncertainty fallback) stays authoritative.
+        """
+        idx = self._frame_index if frame_index is None else int(frame_index)
+        self._frame_index = idx + 1
+
+        if high_rate is not None:
+            self.fusion.predict(high_rate)
+        if ran_low_rate and low_rate is not None:
+            self.fusion.correct(low_rate, gate_k=self.gate_k)
+
+        state = self.fusion.state
+        self._last_status = state.status
+        return PipelineStepResult(
+            frame_index=idx,
+            timestamp_s=timestamp_s,
+            state=state,
+            high_rate=high_rate,
+            low_rate=low_rate,
+            ran_low_rate=ran_low_rate,
+            schedule_reason=schedule_reason,
+        )
+
 
 __all__ = ["NavigationPipeline", "PipelineStepResult"]

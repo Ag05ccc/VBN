@@ -144,6 +144,63 @@ def test_pipeline_reset_resets_all_modules() -> None:
     assert r.ran_low_rate is True
 
 
+def test_step_with_measurements_predicts_then_corrects() -> None:
+    fusion = _seeded_fusion(lat=39.5, lon=31.0)
+    pipe = NavigationPipeline(fusion=fusion, high_rate=None, low_rate=None)
+
+    hr = HighRateMeasurement(timestamp_s=1.0, delta_north_m=100.0, confidence=0.9, status="accepted")
+    lr = LowRateMeasurement(
+        timestamp_s=1.0,
+        candidates=(AbsolutePositionCandidate(lat=40.0, lon=31.0, confidence=1.0),),
+        status="accepted",
+    )
+    r = pipe.step_with_measurements(
+        timestamp_s=1.0, high_rate=hr, low_rate=lr, ran_low_rate=True, schedule_reason="every_frame"
+    )
+    # Correct (absolute fix) owns the final state.
+    assert r.state.status == "corrected"
+    assert abs(r.state.lat - 40.0) < 1e-9
+    assert r.ran_low_rate is True
+    assert r.schedule_reason == "every_frame"
+    assert r.high_rate is hr and r.low_rate is lr
+
+
+def test_step_with_measurements_coast_predicts_only() -> None:
+    fusion = _seeded_fusion(lat=39.5, lon=31.0)
+    pipe = NavigationPipeline(fusion=fusion, high_rate=None, low_rate=None)
+
+    hr = HighRateMeasurement(timestamp_s=1.0, delta_north_m=100.0, confidence=0.9, status="accepted")
+    # A low-rate measurement is present but ran_low_rate is False -> NOT applied.
+    lr = LowRateMeasurement(
+        timestamp_s=1.0,
+        candidates=(AbsolutePositionCandidate(lat=45.0, lon=31.0, confidence=1.0),),
+        status="accepted",
+    )
+    r = pipe.step_with_measurements(
+        timestamp_s=1.0, high_rate=hr, low_rate=lr, ran_low_rate=False, schedule_reason="coast"
+    )
+    assert r.state.status == "predicted"  # predict ran, correct did not
+    assert r.ran_low_rate is False
+    # State moved north from the +100 m predict, NOT snapped to the 45.0 fix.
+    assert r.state.lat > 39.5
+    assert r.state.lat < 40.0
+
+
+def test_step_with_measurements_honors_gate_k() -> None:
+    fusion = _seeded_fusion(lat=39.5, lon=31.0)
+    pipe = NavigationPipeline(fusion=fusion, high_rate=None, low_rate=None, gate_k=3.0)
+    # No predict; outlier fix with tight uncertainty -> rejected by the gate.
+    lr = LowRateMeasurement(
+        timestamp_s=0.0,
+        candidates=(AbsolutePositionCandidate(lat=45.0, lon=31.0, uncertainty_m=5.0, confidence=1.0),),
+        uncertainty_m=5.0,
+        status="accepted",
+    )
+    r = pipe.step_with_measurements(timestamp_s=0.0, low_rate=lr, ran_low_rate=True)
+    assert r.state.status == "rejected_outlier"
+    assert abs(r.state.lat - 39.5) < 1e-6
+
+
 def test_pipeline_gate_k_rejects_outlier_correction() -> None:
     high = FakeHighRate()
     # Low-rate returns a wild outlier far from the seed/prediction.
