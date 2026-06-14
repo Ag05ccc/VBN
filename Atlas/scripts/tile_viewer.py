@@ -1451,6 +1451,7 @@ def _nav_bar_html(active: str) -> str:
         ("dataset", "/dataset", "Dataset"),
         ("replay", "/replay", "Replay"),
         ("datatest", "/datatest", "DataTest"),
+        ("architecture", "/architecture", "Architecture"),
         ("tests", "/tests", "Test Dashboard"),
         ("backend", "/backend", "Backend Monitor"),
     )
@@ -5018,6 +5019,210 @@ fetch('/api/datatest/run/status').then(function(r){return r.json();}).then(funct
 </html>"""
 
 
+def make_architecture_html() -> str:
+    """Project architecture page: the VNS module graph + relationships + current
+    status, rendered with mermaid (loaded from CDN like Leaflet). The graph and
+    the module legend are CURATED from the real package layout (vns/*) and the
+    project's findings — edit the MERMAID spec / MODULES list below when the
+    architecture changes. colour = status (red=blocked, green=ok/validated,
+    amber=partial/debt)."""
+    mermaid = """flowchart TB
+  subgraph IN["INPUTS"]
+    CAM["BEV camera frame<br/>+ attitude / pose"]
+    MAP["Satellite reference map<br/>open tiles / dataset ortho"]
+  end
+  subgraph DS["vns/datasets — adapters"]
+    UAV["UAV-VisLoc"]
+    AVL["AerialVL"]
+  end
+  subgraph FE["vns/features — extraction"]
+    D3["DINOv3 / DINOv2<br/>patch + VLAD"]
+    CV["cvgl_extractor<br/>Game4Loc / AnyLoc"]
+  end
+  PREP["vns/pipeline<br/>dataset_preparation<br/>ortho - tiles - FAISS - TileMosaic"]
+  subgraph MF["matching frontend"]
+    FM["frame_matcher /<br/>matcher_factory"]
+    SG["matching/spatial_gate"]
+    VF["LightGlue verifier<br/>fine-zoom"]
+  end
+  subgraph LZ["vns/localization — CORE MODULES"]
+    LR["low_rate<br/>DescriptorFaissRelocalizer"]
+    HR["high_rate<br/>Visual / LightGlue tracker"]
+    FU["fusion<br/>SimpleFusionEstimator"]
+    SC["scheduler"]
+  end
+  subgraph RT["vns/runtime + pipeline — orchestration"]
+    NP["navigation_pipeline<br/>composition root"]
+    TF["test_flight<br/>orchestrator (god-object)"]
+    RC["run_config"]
+  end
+  EG["vns/communication<br/>MAVLink GPS_INPUT"]
+  AP["PX4 / ArduPilot EKF"]
+  SIM["vns/simulation<br/>frame_source / JSBSim"]
+  DT["vns/datatest<br/>real-flight replay harness"]
+  ATL["Atlas GUI<br/>this app"]
+  UAV --> CAM
+  AVL --> CAM
+  UAV --> MAP
+  AVL --> MAP
+  SIM --> CAM
+  CAM --> D3
+  CAM --> CV
+  MAP --> PREP
+  D3 --> PREP
+  CV --> PREP
+  PREP --> FM
+  CAM --> FM
+  FM --> SG
+  FM --> VF
+  FM --> LR
+  SC --> LR
+  LR --> FU
+  HR --> FU
+  FU --> NP
+  NP --> TF
+  RC --> TF
+  TF --> EG
+  EG --> AP
+  DT --> TF
+  TF --> ATL
+  classDef blocked fill:#2a0f12,stroke:#8b2b2b,color:#ff9e9e;
+  classDef ok fill:#10241a,stroke:#2e7d32,color:#9ae6a0;
+  classDef partial fill:#241f10,stroke:#8a6d1b,color:#ffd54f;
+  classDef io fill:#10171f,stroke:#2a3f4a,color:#bcd5df;
+  class CAM,MAP,UAV,AVL,SIM,AP io;
+  class LR blocked;
+  class FU,SC ok;
+  class HR,EG,VF,TF partial;
+"""
+    modules = [
+        ("low_rate", "vns/localization/low_rate", "blocked",
+         "Absolute relocalizer (DINOv3-VLAD / Game4Loc / AnyLoc -> FAISS retrieval). Trained-area strong (~80% top1); UNSEEN geography ~30% top1 = the cross-domain descriptor wall (the binding constraint)."),
+        ("high_rate", "vns/localization/high_rate", "partial",
+         "Frame-to-frame visual tracker (DINOv3 patch / LightGlue) that coasts fusion between absolute fixes. Standalone real-data drift not yet benchmarked."),
+        ("fusion", "vns/localization/fusion", "validated*",
+         "Kalman state estimator; owns the final navigation state. Validated on TRAINED geography (P03 ~284m CEP50 / 1.9% false-lock); inherits low_rate's unseen-geography weakness."),
+        ("scheduler", "vns/localization/scheduler", "ok",
+         "Gates the expensive low_rate behind an every-N + on-loss / uncertainty trigger policy."),
+        ("features", "vns/features", "ok",
+         "DINOv3/DINOv2 (patch + VLAD) default; cvgl_extractor adds Game4Loc fine-tunes (B3 candidate) + AnyLoc (best zero-shot)."),
+        ("matching", "vns/pipeline/frame_matcher + vns/matching", "partial",
+         "FAISS retrieval + spatial_gate + fine-zoom LightGlue verifier (high-precision / low-recall fix anchor)."),
+        ("navigation_pipeline", "vns/pipeline/navigation_pipeline", "new",
+         "Composition root: assembles the 3 core modules + scheduler into the predict/correct loop (partially adopted by test_flight)."),
+        ("test_flight", "vns/runtime/test_flight + run_config", "debt",
+         "End-to-end orchestrator (1318-line god-object) + the RunConfig split. The merge hotspot."),
+        ("communication", "vns/communication", "partial",
+         "MAVLink GPS_INPUT egress to PX4 / ArduPilot. Built + transport-tested, but NOT position-quality-gated yet."),
+        ("simulation", "vns/simulation", "ok",
+         "Synthetic frame source (renders a BEV from pose) + JSBSim; the byte-identical synthetic Map path."),
+        ("datatest", "vns/datatest", "ok",
+         "Real open-source-dataset replay harness (UAV-VisLoc / AerialVL) driving the real pipeline end-to-end."),
+        ("datasets", "vns/datasets", "ok",
+         "Dataset adapters (UAV-VisLoc, AerialVL): drone frames + GT track + reference ortho."),
+        ("atlas", "Atlas/", "ok",
+         "This web GUI: Map / DataTest / Architecture debug + replay views."),
+    ]
+
+    def _cls(s):
+        if s.startswith("blocked"):
+            return "st-blocked"
+        if s.startswith(("partial", "debt")):
+            return "st-partial"
+        return "st-ok"
+
+    rows = []
+    for name, pkg, status, desc in modules:
+        rows.append(
+            f'<div class="mod"><div class="modhead">'
+            f'<span class="modname">{name}</span>'
+            f'<span class="pill {_cls(status)}">{status}</span></div>'
+            f'<div class="modpkg">{pkg}</div>'
+            f'<div class="moddesc">{desc}</div></div>'
+        )
+    modules_html = "".join(rows)
+
+    page = """<!DOCTYPE html>
+<html>
+<head>
+<title>VNS Architecture</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #070b10; color: #d7e3ea;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+  .hdr { padding: 10px 16px; border-bottom: 1px solid #16303d; background: #0b141b; }
+  .hdr h1 { margin: 0 0 2px 0; font-size: 16px; color: #00e5ff; }
+  .hdr .sub { color: #8ea0aa; font-size: 12px; }
+  .hdr .legend { margin-top: 6px; display: flex; gap: 14px; font-size: 11px; flex-wrap: wrap; }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:5px; vertical-align:middle; }
+  main { display: grid; grid-template-columns: 1.7fr 1fr; gap: 12px; padding: 12px;
+    min-height: calc(100vh - 120px); }
+  section { border: 1px solid #16303d; background: #0b1117; border-radius: 6px; overflow: hidden; }
+  section h2 { margin: 0; padding: 9px 11px; font-size: 13px; color: #00e5ff;
+    border-bottom: 1px solid #16303d; background: #0d1820; }
+  #diagram { padding: 12px; overflow: auto; max-height: calc(100vh - 150px); }
+  #diagram .mermaid { min-width: 520px; }
+  #modlist { padding: 8px 11px; overflow-y: auto; max-height: calc(100vh - 150px); }
+  .mod { padding: 8px 0; border-bottom: 1px solid #142631; }
+  .mod:last-child { border-bottom: 0; }
+  .modhead { display: flex; align-items: center; justify-content: space-between; }
+  .modname { color: #fff; font-weight: bold; }
+  .modpkg { color: #6f97a8; font-size: 11px; margin: 2px 0 3px 0; overflow-wrap: anywhere; }
+  .moddesc { color: #a9bcc6; font-size: 12px; line-height: 1.4; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px;
+    border: 1px solid #344b57; }
+  .st-ok { border-color: #2e7d32; color: #8bc34a; }
+  .st-partial { border-color: #8a6d1b; color: #ffd54f; }
+  .st-blocked { border-color: #8b2b2b; color: #ff6e6e; }
+  .err { color: #ff6e6e; padding: 10px; }
+</style>
+</head>
+<body>
+__NAV__
+<div class="hdr">
+  <h1>VNS — Module Architecture &amp; Relationships</h1>
+  <div class="sub">Data flow: camera + reference map &rarr; features &rarr; matching &rarr; low/high-rate localizers &rarr; fusion &rarr; navigation state &rarr; autopilot. Colour = current status.</div>
+  <div class="legend">
+    <span><span class="dot" style="background:#2e7d32"></span>ok / validated</span>
+    <span><span class="dot" style="background:#8a6d1b"></span>partial / debt</span>
+    <span><span class="dot" style="background:#8b2b2b"></span>blocked (research)</span>
+    <span><span class="dot" style="background:#2a3f4a"></span>I/O · external</span>
+  </div>
+</div>
+<main>
+  <section>
+    <h2>Module graph</h2>
+    <div id="diagram"><pre class="mermaid">__MERMAID__</pre></div>
+  </section>
+  <section>
+    <h2>Modules &amp; status</h2>
+    <div id="modlist">__MODULES__</div>
+  </section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<script>
+  try {
+    mermaid.initialize({ startOnLoad: true, theme: 'dark', securityLevel: 'loose',
+      flowchart: { htmlLabels: true, curve: 'basis', nodeSpacing: 28, rankSpacing: 40 } });
+  } catch (e) {
+    document.getElementById('diagram').innerHTML =
+      '<div class="err">mermaid failed to load (offline CDN?). Graph spec is below as text.</div>'
+      + '<pre style="white-space:pre-wrap;color:#9fb3bd">' + (window.__mmsrc || '') + '</pre>';
+  }
+</script>
+</body>
+</html>"""
+    # Escape the <br/> in the mermaid spec so the browser does NOT turn them into
+    # real <br> DOM nodes (which mermaid's textContent read would drop); as
+    # &lt;br/&gt; they survive as literal text and mermaid (htmlLabels) renders
+    # them as in-label line breaks.
+    page = page.replace("__MERMAID__", mermaid.replace("<br/>", "&lt;br/&gt;"))
+    page = page.replace("__MODULES__", modules_html)
+    return page.replace("__NAV__", _nav_bar_html("architecture"))
+
+
 def make_html(db_path: str) -> str:
     by_zoom = get_tile_bounds(db_path)
 
@@ -6687,6 +6892,14 @@ class TileHandler(http.server.SimpleHTTPRequestHandler):
 
         if parsed.path == "/datatest":
             html = make_datatest_html()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode())
+            return
+
+        if parsed.path == "/architecture":
+            html = make_architecture_html()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
