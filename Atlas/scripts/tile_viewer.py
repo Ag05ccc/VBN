@@ -1451,7 +1451,7 @@ def _nav_bar_html(active: str) -> str:
         ("dataset", "/dataset", "Dataset"),
         ("replay", "/replay", "Replay"),
         ("datatest", "/datatest", "DataTest"),
-        ("architecture", "/architecture", "Architecture"),
+        ("architecture", "/architecture", "Architecture &amp; Docs"),
         ("tests", "/tests", "Test Dashboard"),
         ("backend", "/backend", "Backend Monitor"),
     )
@@ -5142,10 +5142,196 @@ def make_architecture_html() -> str:
         )
     modules_html = "".join(rows)
 
+    # Onboarding docs (Turkish): the "get into the project from here" content.
+    # Each entry is (anchor_id, title, html_body). Bodies are plain HTML injected
+    # via .replace() (NOT .format()), so braces/percent signs are safe verbatim.
+    doc_sections = [
+        ("nedir", "1. Proje nedir? Hangi problemi çözüyoruz?", """
+<p>VNS = <b>Visual Navigation System</b> (Görsel Navigasyon Sistemi). Sabit kanatlı bir İHA için geliştiriyoruz.</p>
+<p>Normalde bir İHA nerede olduğunu <b>GPS</b> ile bilir. GPS karıştırılabilir (jamming), kandırılabilir (spoofing) veya tamamen kaybolabilir. Böyle bir durumda uçak kendi konumunu bilemez hale gelir.</p>
+<p><b>Çözümümüz:</b> Uçağın altına bakan bir kamera koyuyoruz (kuşbakışı görüntü). Kameranın gördüğü yeri, önceden hazırladığımız ve <b>GPS koordinatları bilinen</b> uydu harita parçalarıyla (tile) karşılaştırıyoruz. Kameranın o an hangi parçaya benzediğini bulunca, uçağın <b>mutlak konumunu</b> GPS olmadan buluyoruz. Nihai hedef: bu konumu <b>MAVLink</b> ile otopilota (PX4 / ArduPilot) besleyip GPS'in yerini almak veya onu desteklemek.</p>
+<h4>En baştan kafaya yerleşmesi gereken iki prensip</h4>
+<ul>
+<li><b>IMU/sensör tek başına GPS'in yerini tutamaz.</b> Sadece ivmeölçer ve jiroskoptan konum hesaplarsanız hata zamanla karesel (ivme) ve hatta küpsel (jiro kayması) büyür. Er ya da geç <b>mutlak bir dış referans</b> (bizim uydu eşleştirmemiz) şarttır.</li>
+<li><b>Bu bir &ldquo;yer tanıma&rdquo; (place recognition) problemidir, görsel odometri (VIO) değildir.</b> VIO sistemleri kareler arası <i>göreli</i> hareketi hesaplar; bizimki uydu veritabanına karşı <i>mutlak</i> konum bulur. Bu ikisi karıştırılmamalı.</li>
+</ul>"""),
+        ("nasil", "2. Sistem nasıl çalışır? (adım adım)", """
+<p>İki aşama var: <b>uçuştan önce hazırlık</b> (offline) ve <b>uçuş sırasında her kare için çalışan döngü</b> (online).</p>
+<h4>A) Uçuştan önce — hazırlık</h4>
+<ol>
+<li><b>Uydu parçalarını indir ve veritabanı kur.</b> Bir bölgenin uydu görüntülerini küçük karelere bölüp, GPS koordinatına göre yerel bir SQLite veritabanına indeksleriz. (<code>vns/tiles</code>; arayüzü <code>Atlas/</code>)</li>
+<li><b>Her parçadan descriptor çıkar ve FAISS indeksi kur.</b> Her parçayı DINOv3 ile bir sayı vektörüne çevirip <b>FAISS</b> arama indeksine koyarız; her kayıt kendi parçasının enlem/boylamını taşır. (<code>vns/pipeline/dataset_preparation.py</code>)</li>
+</ol>
+<h4>B) Uçuş sırasında — her kare için döngü</h4>
+<ol>
+<li><b>Kamera karesi girer</b> (bugün simülasyondan, ileride gerçek kameradan).</li>
+<li><b>Özellik çıkarımı.</b> DINOv3 kareyi bir descriptor vektörüne çevirir. Önemli: ağ konumu <i>hesaplamaz</i>, sadece özellik üretir.</li>
+<li><b>Geri getirme (retrieval).</b> Vektör FAISS'te aranır, en benzeyen <b>ilk-K parça</b> GPS'leriyle döner. (Atlas'taki &ldquo;sarı noktalar&rdquo; = aday parça merkezleri.)</li>
+<li><b>Mekânsal kapı.</b> Coğrafi olarak mantıksız sıçramalar elenir.</li>
+<li><b>Geometrik doğrulama.</b> Kamera karesi her adayla <b>SuperPoint + LightGlue</b> ile nokta-nokta eşleştirilir; az eşleşen adaylar <b>reddedilir</b>, kabul edilen kaba merkez <b>alt-parça hassas konuma</b> çekilir.</li>
+<li><b>Füzyon.</b> Mutlak düzeltmeyi (ve ileride high_rate ölçümünü) alır, kötü düzeltmeleri reddeder, <b>tek nihai konumu</b> üretir.</li>
+<li><b>Olay/çıktı.</b> Her kare için gerçek/tahmini konum, kamera ayak izi, hata (m) ve adaylar kaydedilir; Atlas görselleştirir.</li>
+<li><b>Otopilot adaptörü (gelecek).</b> MAVLink enjeksiyonu, modül doğrulanana kadar bilinçli olarak ertelendi.</li>
+</ol>"""),
+        ("uc-modul", "3. Üç çekirdek modül", """
+<p>Sistemin kalbi üç katmandır. Üçü de gerçek, <b>değiştirilebilir</b> soyutlamalar olarak (protokol + uygulama) kodda mevcut. Tasarım bitti; kalan iş bunları canlı runtime'a <i>temiz şekilde bağlamak</i>.</p>
+<table>
+<tr><th>Katman</th><th>Sorumluluk</th><th>Hız</th><th>Çıktısı</th></tr>
+<tr><td><b>high_rate</b></td><td>Ardışık iki kamera karesi arasındaki <b>göreli</b> hareketi bulur. Haritayı bilmez.</td><td>Yüksek FPS</td><td><code>HighRateMeasurement</code></td></tr>
+<tr><td><b>low_rate</b></td><td>Kamera karesini uydu <b>haritasıyla</b> eşleştirip <b>mutlak</b> konum üretir; high_rate'in kaymasını düzeltir.</td><td>Düşük FPS</td><td><code>LowRateMeasurement</code></td></tr>
+<tr><td><b>fusion</b></td><td><b>Tek nihai konumu o sahiplenir.</b> Tahmin + düzeltmeyi birleştirir, kötüleri reddeder.</td><td>Her kare</td><td><code>FusedNavigationState</code></td></tr>
+</table>
+<h4>Nasıl birlikte çalışırlar</h4>
+<pre class="code">her kamera karesi için:
+    high_rate_ölçümü = high_rate.update(kare, önceki_durum)
+    fusion.predict(high_rate_ölçümü)
+    if scheduler.should_run(...):           # her N karede bir, belirsizlik artınca
+        low_rate_ölçümü = low_rate.localize(kare, fusion.durumu)
+        fusion.correct(low_rate_ölçümü)
+    olay_yaz(fusion.durumu)</pre>
+<p>Kilit fikir: <b>high_rate ve low_rate sadece &ldquo;ölçüm&rdquo; üretir, asla &ldquo;durum&rdquo; sahiplenmez. Enlem/boylamı yalnızca fusion sahiplenir.</b> Bu, iki modülün aynı anda konumu sahiplenip runtime'ın hangisine güveneceğini bilememesi tuzağını ortadan kaldırmak için bilinçli bir karardır.</p>
+<div class="callout warn"><b>Mimari notu (&ldquo;fikir tam oturmamış&rdquo; endişesi):</b> Üç modül temiz soyutlamalar olarak var, ama canlı runtime (<code>vns/runtime/test_flight.py</code>) hâlâ döngüyü elle bağlıyor. Bunu düzeltmek için iki büyük refactor <b>tamamlandı</b> (dev <code>TestFlightOptions</code> config'i 7 modüler <code>RunConfig</code> parçasına bölündü; fusion/high_rate/scheduler dikişleri <code>NavigationPipeline</code>'dan akıyor). Tek parça (<code>match_frame</code> low_rate çıktısının protokole tam taşınması) Atlas olay şemasını etkilediği için insan incelemesine ertelendi — bir hata değil, bir şema kararı.</div>"""),
+        ("modeller", "4. Kullandığımız modeller ve teknikler", """
+<p>En kritik ayrım: bir model <b>şu an varsayılan</b> mı, <b>seçilebilir alternatif</b> mi, yoksa <b>sadece notta/dokümanda olan, kodda olmayan</b> bir fikir mi?</p>
+<h4>DINOv3 — ViT-L/16, SAT-493M <span class="pill st-ok">standart</span></h4>
+<p>Görüntüyü zengin sayı vektörlerine çeviren, kendi kendine öğrenmiş bir Vision Transformer. SAT-493M varyantı <b>493 milyon uydu görüntüsüyle</b> eğitilmiş. Rolü: hem low_rate hem high_rate için ana özellik çıkarıcı. Neden: görev kamera↔uydu olduğu için uydu-eğitimli omurga, yer-fotoğrafıyla eğitilmiş DINOv2'den çok daha uygun. Eksi: büyük/ağır; ve tek başına gerçek kamera↔uydu problemini çözmüyor.</p>
+<h4>DINOv2 <span class="pill st-partial">ilk omurga / seçilebilir</span></h4>
+<p>DINOv3'ün önceki nesli, sıradan yer fotoğraflarıyla eğitilmiş. Projenin başlangıç omurgasıydı; artık karşılaştırma için seçilebilir.</p>
+<h4>VLAD / hard-VLAD <span class="pill st-ok">standart</span></h4>
+<p>Bir görüntünün çok sayıda küçük &ldquo;yama vektörünü&rdquo; tek bir sabit boy özet vektöre sıkıştıran tarif. DINOv3'ün yama ızgarasını FAISS'in arayabileceği tek descriptor'a çevirir. Eksi: bir codebook gerektirir; &ldquo;hard&rdquo; atama sınırda hassastır.</p>
+<h4>FAISS (kosinüs araması) <span class="pill st-ok">standart</span></h4>
+<p>Bir sorgu vektörü verince milyonlarca kayıt arasından en benzeyenleri çok hızlı bulan kütüphane. low_rate'in geri getirme motoru. Eksi: sadece benzerliğe göre sıralar; <b>en üst sonuç doğru olmak zorunda değil</b> (&ldquo;FAISS rank-0 ≠ seçilen&rdquo;), üstüne doğrulama gerekir.</p>
+<h4>SuperPoint + LightGlue <span class="pill st-partial">bağlı, opsiyonel</span></h4>
+<p>SuperPoint görüntüde ayırt edici noktalar bulur; LightGlue iki görüntünün noktalarını eşleştirir. İki iş: (1) <b>low_rate doğrulayıcı/hassaslaştırıcı</b> — FAISS adaylarını reddeder/onaylar ve kaba merkezi alt-parça hassas konuma çeker (varsayılan KAPALI); (2) high_rate'te ardışık kareler arası ince hareket izleme (alternatif). Eksi: pahalı; kamera ile harita çözünürlüğü (GSD) yakın değilse hiç eşleşme bulamaz.</p>
+<h4>AnyLoc (AnyLoc-VLAD-DINOv2) <span class="pill st-partial">seçilebilir alternatif</span></h4>
+<p>Yayınlanmış &ldquo;her yerde çalışır&rdquo; yer-tanıma yöntemi. Kendi DINOv3+VLAD tasarımımızı yerleşik bir temele karşı kıyaslamak için tutuluyor. Eksi: harici repo + sözlük gerektirir, ağır ViT-G kullanır.</p>
+<div class="callout block"><b>Sadece fikir aşamasında (KODDA YOK):</b> <b>SALAD / SelaVPR / CricaVPR / BoQ</b> — modern VPR yöntemleri, yalnızca dokümanlarda geçiyor, kod yok. <b>XFeat</b> — hafif nokta eşleştirici, yalnızca <code>notes-to-me.txt</code>'de tek kelime, kod yok.</div>
+<div class="callout"><b>Unutma:</b> hiçbir omurga (DINOv2/DINOv3) konum hesaplamaz; hepsi sadece özellik üretir. Konumu downstream FAISS + LightGlue + füzyon üretir.</div>"""),
+        ("kod", "5. Kod tabanı haritası", """
+<p>Ana kütüphane <code>vns/</code> altında. En çok dokunulacak yerler:</p>
+<ul>
+<li><code>vns/features/</code> — Özellik çıkarımı (DINOv3, DINOv2, VLAD, AnyLoc, omurga seçimi).</li>
+<li><code>vns/localization/low_rate/</code> — Mutlak yeniden konumlandırma (FAISS relocalizer, DINOv3+VLAD, LightGlue doğrulayıcı, registry).</li>
+<li><code>vns/localization/high_rate/</code> — Kareden kareye izleme.</li>
+<li><code>vns/localization/fusion/</code> — Durum kestirimi (SimpleFusionEstimator, ölçüm sözleşmeleri).</li>
+<li><code>vns/localization/scheduler.py</code> — low_rate ne zaman koşsun.</li>
+<li><code>vns/pipeline/</code> — Orkestrasyon (navigation_pipeline, frame_matcher, matcher_factory).</li>
+<li><code>vns/runtime/</code> — test_flight (motor), run_config, events.</li>
+<li><code>vns/datatest/</code> — Gerçek veri seti tekrar oynatma (<code>python -m vns.datatest</code>).</li>
+<li><code>vns/simulation/</code> — JSBSim dinamiği, kare üretimi, kamera modeli.</li>
+<li><code>vns/communication/</code> — MAVLink köprüsü ve mesajlar.</li>
+<li><code>Atlas/</code> — Bu web arayüzü. <b>Kural:</b> VBN runtime, Atlas'ı asla import etmez.</li>
+</ul>
+<p>Test takımı <code>tests/</code> altında; pytest ile ~525 test geçiyor.</p>"""),
+        ("calistirma", "6. Nasıl çalıştırılır?", """
+<pre class="code"># Gerçek veri seti tekrar oynatma (DataTest) — en sık kullanılan:
+cd /home/gz/VBN &amp;&amp; PYTHONPATH=/home/gz/VBN .venv/bin/python -m vns.datatest \\
+  --dataset uav_visloc --root data/datasets/uav_visloc/extracted \\
+  --seq 03 --zoom 15 --matcher faiss
+
+# Sentetik test uçuşu (JSBSim dinamiği ile):
+python scripts/run_test_flight.py --route rectangle
+
+# Atlas web arayüzü (tile tarayıcı + DataTest + bu sayfa):
+python Atlas/scripts/tile_viewer.py        # http://localhost:8765
+
+# Kıyas takımları:
+python -m vns.cli.run_benchmark
+python -m vns.cli.run_real_benchmark --dataset uav_visloc</pre>"""),
+        ("durum", "7. Modül durumları (done / partial / blocked)", """
+<p>Etiketler: <b>done</b> = kurulu + doğrulanmış; <b>partial</b> = sınırlı koşulda çalışır, bir engel kaldı; <b>blocked</b> = kalan engel araştırma cephesidir.</p>
+<table>
+<tr><th>Modül</th><th>Durum</th><th>Özet (sayılarla)</th></tr>
+<tr><td><b>low_rate</b></td><td><span class="pill st-blocked">blocked</span></td><td>Eğitilmiş coğrafyada güçlü (P03 top-1 ~%80, CEP50 284 m). Görülmemiş parçalarda top-1 <b>~%27–34</b>; hiçbir kapı &ldquo;yanlış-kilit &lt;%5 VE CEP50 &lt;500 m&rdquo; hedefine ulaşamadı.</td></tr>
+<tr><td><b>high_rate</b></td><td><span class="pill st-partial">partial</span></td><td>İzleyiciler var; Kuzey-ekseni işaret hatası düzeltildi (519ae30). Tek başına kayma/FPS kıyaslanmadı; varsayılan KAPALI.</td></tr>
+<tr><td><b>fusion</b></td><td><span class="pill st-partial">validated*</span></td><td>P03'te offline: <b>284 m CEP50 / 521 m CEP90 / %1.9 yanlış-kilit</b>; margin kapısıyla 258 m / %0.7. Globalde imzalanamaz (low_rate'e bağımlı).</td></tr>
+<tr><td><b>autopilot-egress</b></td><td><span class="pill st-partial">partial</span></td><td><code>GPS_INPUT</code> gönderiyor; <b>henüz konum-kalite kapısı yok</b> — gerçek enjeksiyondan önce şart.</td></tr>
+<tr><td><b>SITL</b></td><td><span class="pill st-partial">partial</span></td><td>ArduPlane SITL kurulu; tam kapalı-döngü VNS→SITL testi henüz takımda yok.</td></tr>
+<tr><td><b>realistic-camera</b></td><td><span class="pill st-blocked">blocked</span></td><td>Çapraz-alan: çıplak DINOv3-VLAD+LightGlue gerçek dron↔uydu'yu çözmüyor (kapısız ~2.5 km). Bir hata değil.</td></tr>
+</table>
+<div class="callout"><b>Bugün imzalanabilecek tek şey:</b> <code>low_rate + fusion</code> ikilisi, offline, <b>eğitilmiş coğrafyada</b> (P03: 284 m CEP50 / %1.9). Gerçek ve tekrarlanabilir bir kilometre taşı.</div>"""),
+        ("deneyler", "8. Deneyler ve sonuçlar", """
+<h4>F-serisi (B3-FT model + füzyon, UAV-VisLoc DataTest)</h4>
+<table>
+<tr><th>Koşu</th><th>CEP50 (m)</th><th>CEP90 (m)</th><th>Yanlış-kilit</th><th>Held</th></tr>
+<tr><td><b>P03</b> (eğitilmiş) kapısız</td><td>284</td><td>521</td><td>%1.9</td><td>%0</td></tr>
+<tr><td>P03 margin kapısı</td><td><b>258</b></td><td>—</td><td><b>%0.7</b></td><td>%6.4</td></tr>
+<tr><td><b>P01</b> (görülmemiş) kapısız</td><td>632</td><td>2695</td><td>%34</td><td>%0</td></tr>
+<tr><td>P01 her iki kapı</td><td>891</td><td>—</td><td>%15.5</td><td>%57</td></tr>
+<tr><td><b>P09</b> (görülmemiş) kapısız</td><td>682</td><td>7014</td><td>%45</td><td>%0</td></tr>
+<tr><td>P09 her iki kapı</td><td>1610</td><td>4548</td><td>%7.3</td><td>%73</td></tr>
+</table>
+<p><b>Karar:</b> görülmemiş parçalarda &ldquo;yanlış-kilit &lt;%5 VE CEP50 &lt;500 m&rdquo; &rarr; <b>hiçbir kombinasyon geçemedi.</b> P03 korundu, hatta iyileşti.</p>
+<h4>B-serisi model varyantları (CEP50 / top-1)</h4>
+<table>
+<tr><th>Parça</th><th>B3 (aday)</th><th>B4</th><th>B5</th></tr>
+<tr><td>P01</td><td>705 / %29</td><td>917 / %30</td><td>739 / %27</td></tr>
+<tr><td>P03</td><td>210 / %82</td><td>207 / %80</td><td>212 / %76</td></tr>
+<tr><td>P09</td><td>685 / %34</td><td>684 / %33</td><td>1000 / %28</td></tr>
+</table>
+<p><b>En önemli sonuç:</b> görülmemiş bölgede top-1 B3/B4/B5 boyunca <b>~%27–34'te sabit kaldı</b> &rarr; UAV-VisLoc içi eğitim varyasyonları tükendi. Kaldıraç artık <b>veri çeşitliliği</b> (AerialVL) ya da <b>mimari</b> (fine-zoom doğrulama).</p>"""),
+        ("darbogaz", "9. Asıl darboğaz (dürüstçe)", """
+<div class="callout block"><b>Projeyi kilitleyen tek sayı:</b> görülmemiş coğrafyada geri getirme <b>top-1 doğruluğu ~%30'dan ~%50–60'a çıkmalı.</b></div>
+<ul>
+<li>Bunun altında <b>füzyon taşıyamaz.</b> P03'ü ~%80 top-1 ile taşıyor; P01/P09'u ~%30 ile taşıyamıyor.</li>
+<li><b>Kapı hileleri hatayı yeniden dağıtır ama sinyal yaratmaz.</b> Yanlış-kilidi düşürürken susmayı (held) patlatır ve medyanı kaydırır.</li>
+<li>Kilit gözlem: gerçek görüntüde <b>recall@top-10 ≈ %93–99 ama top-1 ≈ %16–35.</b> Doğru parça neredeyse hep havuzda, ama descriptor onu birinci sıraya koyamıyor — cevap geri getiriliyor ama tanımlanamıyor.</li>
+<li><b>Çapraz-alan:</b> kamera = gerçek dron foto, harita = ayrı uydu ortofoto. Bu bir hata değil, projenin çekirdek araştırma problemi.</li>
+</ul>"""),
+        ("fine-zoom", "10. En yeni mimari kaldıraç: fine-zoom doğrulama kapısı", """
+<p><b>Durum: kablolama KURULDU, birim testleri yazıldı; ek + varsayılan-KAPALI; henüz GPU'da KIYASLANMADI.</b> Kapalıyken tüm takım byte-identical (525 geçti).</p>
+<p><b>Hedeflediği sorun:</b> Gerçek dron↔uydu'da LightGlue doğrulama katmanı şu anda karelerin <b>~%100'ünü reddediyor</b> (<code>held=1.0</code>). Kaba harita parçası (z15/z16, ~4 m/piksel) detay açısından fakir; eşleştirecek doku yok.</p>
+<p><b>Çözüm — &ldquo;GSD-band split&rdquo;:</b> Adayları yine kaba zoom'da bul (FAISS indeksi değişmez), ama her adayı <b>daha ince</b> bir referanstan (tam çözünürlüklü ortofoto <code>zoom+2</code>'de yeniden tile'lanmış, ~4× ince) render edip doğrula. Böylece LightGlue'nun eşleştirecek dokusu olur.</p>
+<div class="callout"><b>Kazanma koşulu:</b> <code>held</code> 1.0'ın altına düşer VE görülmemiş parçada yanlış-kilit düşerken CEP korunur.</div>"""),
+        ("metrikler", "11. Metrikler — neyi ölçüyoruz, sonucu nasıl okuruz?", """
+<p>Her şey kare başına tek çekirdek sayıya dayanır: <code>error_m</code> = gerçek konum ile tahmin arasındaki mesafe (metre). Küçük = iyi.</p>
+<h4>Kare kovaları (oranların paydası)</h4>
+<ul>
+<li><code>evaluated_frames</code> = tüm kareler − render edilemeyenler. <b>Tüm oranların paydası.</b></li>
+<li><code>held</code> = modülün cevap vermeyi reddettiği kareler. Emin değilken susmak <b>iyidir</b>.</li>
+<li><code>false_locks</code> = kabul edilen ama hatası eşiği (200 m) aşan kareler. <b>Tehlikeli: hem emin hem yanlış.</b></li>
+</ul>
+<h4>Hata metrikleri (kabul edilen karelerde)</h4>
+<ul>
+<li><b>CEP50</b> — medyan hata. &ldquo;CEP50 = 4 m&rdquo; &rarr; fikslerin yarısı 4 m içinde. Tipik kalite, aykırılara dayanıklı.</li>
+<li><b>CEP90</b> — fikslerin %90'ı bu yarıçapta. <b>Asıl geç/kal eşiği</b> (kabul: CEP90 ≤ 50 m).</li>
+<li><b>RMSE</b> — karesel ortalama kök; büyük hataları sert cezalandırır.</li>
+</ul>
+<h4>Oran metrikleri (güvenlik)</h4>
+<ul>
+<li><b>held_rate</b> — ne sıklıkta sustu. 1.0'a yakın = &ldquo;her şeyi reddediyor&rdquo; (başarısızlık). Kabul: ≤ 0.5.</li>
+<li><b>false_lock_rate</b> — <b>ne sıklıkta emin-ama-yanlış oldu. EN KRİTİK güvenlik metriği.</b> Konfigürasyonları bununla kıyaslarız, ortalama hatayla değil.</li>
+<li><b>top-1 retrieval</b> — FAISS'in en iyi parçası gerçekten doğru parça mı? Projenin döndüğü sayı (hedef ≳%50–60, şu an ~%30).</li>
+<li><b>drift</b> — high_rate'in metriği: mutlak fiks olmadan hatanın birikmesi (ölçülen ~4.6–7.3 km / 192 kare &rarr; tek başına çözüm değil).</li>
+</ul>
+<div class="callout warn"><b>Tek uyarı:</b> kıyas takımının yeşil olması <b>iyimserdir</b> — kamera karesi, doğrulayıcının eşleştirdiği aynı mozaikten kesilir. Yeşil = &ldquo;pipeline doğru&rdquo;, &ldquo;sahaya hazır&rdquo; demek değil.</div>"""),
+        ("yol-haritasi", "12. Yol haritası ve sıradaki adım", """
+<ol>
+<li><b>low_rate geliştirme</b> — <span class="pill st-partial">partial</span> / genel modül olarak <span class="pill st-blocked">blocked</span>. Engel: görülmemişte top-1 ~%30. <b>Tüm projeyi kilitleyen sayı.</b></li>
+<li><b>high_rate geliştirme</b> — <span class="pill st-partial">partial</span>. İşaret hatası düzeltildi; kayma/FPS henüz kıyaslanmadı.</li>
+<li><b>fusion + testler</b> — <span class="pill st-partial">partial</span>. P03'te doğrulandı; low_rate'e bağımlı.</li>
+<li><b>ArduPilot / PX4 entegrasyonu</b> — <span class="pill st-partial">partial</span>. Egress var, konum-kalite kapısı yok.</li>
+<li><b>SITL uçuşu + uçtan uca testler</b> — <span class="pill st-partial">partial</span>. SITL kurulu; kapalı-döngü test yok. 1. maddeye bağlı.</li>
+<li><b>Gerçekçi kamera ile tam benchmark</b> — <span class="pill st-blocked">blocked</span>. DataTest bunun için kuruldu; çapraz-alan boşluğunu ölçtü.</li>
+<li><b>Filtreleme / doğrulama / skorlama alt-modülleri</b> — başlamadı (doğru şekilde 6'ya bağlı).</li>
+</ol>
+<div class="callout"><b>Sıradaki tek somut adım:</b> fine-zoom LightGlue doğrulama kapısını <code>dataset_ortho</code> üzerinde <b>GPU'da doğrulamak</b>. Kablolama kurulu, varsayılan-KAPALI, 13 test geçiyor; henüz GPU kıyası yok. Doğru parça zaten ilk-10 havuzunda (recall@10 ~%93–99) olduğu için, daha güçlü bir yeniden-sıralayıcı <b>yeniden eğitim olmadan</b> doğruluğu yükseltebilir.</div>"""),
+    ]
+    toc_html = "".join(
+        f'<a class="toc-link" href="#doc-{a}">{t}</a>' for a, t, _ in doc_sections
+    )
+    arts_html = "".join(
+        f'<article id="doc-{a}"><h3>{t}</h3>{b}</article>' for a, t, b in doc_sections
+    )
+    docs_html = (
+        f'<div class="docs-toc">{toc_html}</div>'
+        f'<div class="docs-body">{arts_html}</div>'
+    )
+
     page = """<!DOCTYPE html>
 <html>
 <head>
-<title>VNS Architecture</title>
+<title>VNS — Architecture &amp; Project Guide</title>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>
@@ -5177,19 +5363,51 @@ def make_architecture_html() -> str:
   .st-partial { border-color: #8a6d1b; color: #ffd54f; }
   .st-blocked { border-color: #8b2b2b; color: #ff6e6e; }
   .err { color: #ff6e6e; padding: 10px; }
+  /* ---- Onboarding docs band ---- */
+  .docs-band { padding: 6px 12px 48px 12px; border-top: 1px solid #16303d; background: #060a0e; }
+  .docs-inner { max-width: 1000px; margin: 0 auto; }
+  .docs-band > .docs-inner > h2 { color:#00e5ff; font-size:16px; margin: 14px 0 4px 0; }
+  .docs-lead { color:#8ea0aa; font-size:12px; margin: 0 0 8px 0; }
+  .docs-toc { position: sticky; top: 0; background:#060a0e; padding:10px 0; display:flex;
+    flex-wrap:wrap; gap:6px; border-bottom:1px solid #16303d; z-index: 5; }
+  .toc-link { color:#9fb3bd; text-decoration:none; font-size:11px; border:1px solid #234450;
+    padding:2px 8px; border-radius:999px; }
+  .toc-link:hover { color:#00e5ff; border-color:#00e5ff; }
+  .docs-body article { padding: 16px 0 8px 0; border-bottom: 1px solid #122430; scroll-margin-top: 54px; }
+  .docs-body article:last-child { border-bottom: 0; }
+  .docs-body h3 { color:#00e5ff; font-size:15px; margin: 4px 0 10px 0; }
+  .docs-body h4 { color:#cfe6ef; font-size:13px; margin: 14px 0 4px 0; }
+  .docs-body p { line-height:1.65; color:#c4d4dd; margin: 7px 0; }
+  .docs-body ul, .docs-body ol { margin: 6px 0; padding-left: 22px; }
+  .docs-body li { line-height:1.6; color:#c4d4dd; margin: 4px 0; }
+  .docs-body b { color:#eaf3f7; }
+  .docs-body i { color:#bcd5df; }
+  .docs-body code { background:#0d1820; border:1px solid #16303d; border-radius:3px;
+    padding:0 4px; color:#9ae6a0; font-size:12px; }
+  .docs-body pre.code { background:#0a1016; border:1px solid #16303d; border-radius:6px;
+    padding:11px 13px; overflow:auto; color:#bcd5df; line-height:1.55; font-size:12px; }
+  .docs-body pre.code code { background:none; border:0; padding:0; }
+  .docs-body table { border-collapse: collapse; width:100%; margin:10px 0; font-size:12px; }
+  .docs-body th, .docs-body td { border:1px solid #16303d; padding:5px 8px; text-align:left; vertical-align:top; }
+  .docs-body th { background:#0d1820; color:#cfe6ef; }
+  .callout { background:#10241a; border:1px solid #2e7d32; border-left:3px solid #2e7d32;
+    border-radius:6px; padding:10px 12px; margin:11px 0; color:#cfe9d2; line-height:1.6; }
+  .callout.warn { background:#241f10; border-color:#8a6d1b; border-left-color:#8a6d1b; color:#f0e3bf; }
+  .callout.block { background:#2a0f12; border-color:#8b2b2b; border-left-color:#8b2b2b; color:#f3c9c9; }
 </style>
 </head>
 <body>
 __NAV__
 <div class="hdr">
-  <h1>VNS — Module Architecture &amp; Relationships</h1>
-  <div class="sub">Data flow: camera + reference map &rarr; features &rarr; matching &rarr; low/high-rate localizers &rarr; fusion &rarr; navigation state &rarr; autopilot. Colour = current status.</div>
+  <h1>VNS — Mimari &amp; Projeye Giriş</h1>
+  <div class="sub">Üstte modül grafiği ve durum tablosu (mimari bakış); aşağıda projeye sıfırdan giriş dokümanları. Veri akışı: kamera + referans harita &rarr; özellikler &rarr; eşleştirme &rarr; low/high-rate konumlandırıcılar &rarr; füzyon &rarr; navigasyon durumu &rarr; otopilot. Renk = güncel durum.</div>
   <div class="legend">
     <span><span class="dot" style="background:#2e7d32"></span>ok / validated</span>
     <span><span class="dot" style="background:#8a6d1b"></span>partial / debt</span>
     <span><span class="dot" style="background:#8b2b2b"></span>blocked (research)</span>
     <span><span class="dot" style="background:#2a3f4a"></span>I/O · external</span>
   </div>
+  <div style="margin-top:8px"><a href="#docs" style="color:#08121a;background:#00e5ff;text-decoration:none;font-weight:bold;padding:4px 12px;border-radius:4px;display:inline-block;">&#9662; Projeye Giriş Dokümanları</a></div>
 </div>
 <main>
   <section>
@@ -5201,6 +5419,13 @@ __NAV__
     <div id="modlist">__MODULES__</div>
   </section>
 </main>
+<div class="docs-band" id="docs">
+  <div class="docs-inner">
+    <h2>Projeye Giriş (Onboarding)</h2>
+    <p class="docs-lead">Konuya yabancı biri için, basit dille, adım adım. Üstteki grafik &ldquo;ne nereye bağlanıyor&rdquo;ı; aşağıdaki bölümler &ldquo;ne, neden, nasıl ve nerede kaldık&rdquo;ı anlatır.</p>
+    __DOCS__
+  </div>
+</div>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
 <script>
   try {
@@ -5220,6 +5445,7 @@ __NAV__
     # them as in-label line breaks.
     page = page.replace("__MERMAID__", mermaid.replace("<br/>", "&lt;br/&gt;"))
     page = page.replace("__MODULES__", modules_html)
+    page = page.replace("__DOCS__", docs_html)
     return page.replace("__NAV__", _nav_bar_html("architecture"))
 
 

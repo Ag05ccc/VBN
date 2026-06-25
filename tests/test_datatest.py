@@ -116,8 +116,8 @@ def test_build_cfg_shape_and_paths(tmp_path: Path) -> None:
     assert d["area_of_interest"]["lat_min"] == pytest.approx(39.30)
     assert d["area_of_interest"]["lon_max"] == pytest.approx(30.93)
     assert d["tiles"]["zoom"] == 15
-    assert d["features"]["backbone"] == "dinov3"
-    assert d["features"]["descriptor"] == "vlad"
+    assert d["features"]["backbone"] == "game4loc"
+    assert d["features"]["descriptor"] == "global"
     # all artifact paths live under the work dir
     wd = str((tmp_path / "wd").resolve())
     for key in (d["database"]["path"], d["features"]["store_path"],
@@ -126,7 +126,13 @@ def test_build_cfg_shape_and_paths(tmp_path: Path) -> None:
 
 
 def test_default_work_dir_encodes_dataset_seq_zoom() -> None:
-    cfg = DataTestConfig(dataset="uav_visloc", sequence_id="03", zoom=15)
+    # dinov3 (no checkpoint) gives the bare work_dir; constructed explicitly
+    # because the default descriptor is now game4loc B3-FT.
+    cfg = DataTestConfig(
+        dataset="uav_visloc", sequence_id="03", zoom=15,
+        backbone="dinov3", model="dinov3_vitl16_sat493m",
+        descriptor="vlad", checkpoint=None,
+    )
     assert cfg.work_dir == Path("data/datatest/uav_visloc_03_z15")
 
 

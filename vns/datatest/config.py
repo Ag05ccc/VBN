@@ -61,15 +61,23 @@ class DataTestConfig:
     reference_source: str = "dataset_ortho"
     tile_source: str = "esri"
 
-    # -- feature/descriptor stack (matches the low_rate VLAD path) -----------
-    backbone: str = "dinov3"
-    model: str = "dinov3_vitl16_sat493m"
-    descriptor: str = "vlad"
-    # Optional model asset for non-default backbones: Game4Loc/Sample4Geo
-    # fine-tuned checkpoint (.pth) or the AnyLoc VLAD vocabulary (cluster
-    # centers). Unused by the dinov3 default.
-    checkpoint: Path | None = None
-    input_size: int = 256
+    # -- feature/descriptor stack -------------------------------------------
+    # Default low_rate descriptor = Game4Loc B3-FT (UAV-VisLoc fine-tuned), the
+    # strongest MEASURED retrieval on real drone->satellite (top-1 P03 0.82 /
+    # P09 0.34 / P01 0.29) vs the previous DINOv3-VLAD default (0.06 / 0.01 /
+    # 0.14). To restore DINOv3-VLAD: backbone="dinov3",
+    # model="dinov3_vitl16_sat493m", descriptor="vlad", checkpoint=None,
+    # input_size=256. AnyLoc (backbone="anyloc", descriptor="vlad",
+    # model="dinov2_vitg14", checkpoint=<c_centers.pt>, input_size=320) is the
+    # best zero-shot option but collapses on P09.
+    backbone: str = "game4loc"
+    model: str = "vit_base_patch16_rope_reg1_gap_256.sbb_in1k"
+    descriptor: str = "global"
+    # Model asset: Game4Loc/Sample4Geo fine-tuned checkpoint (.pth) or the AnyLoc
+    # VLAD vocabulary (cluster centers). REQUIRED for game4loc/anyloc backbones;
+    # this is the B3-FT UAV-VisLoc checkpoint (portability: relocate as needed).
+    checkpoint: Path | None = Path("data/models/game4loc/visloc_b3ft_e13.pth")
+    input_size: int = 384
     batch_size: int = 4
     device: str = "auto"
     vlad_clusters: int = 64
@@ -182,8 +190,13 @@ class DataTestConfig:
             source_tag = "" if self.reference_source == "dataset_ortho" else f"_{self.reference_source}"
             # Non-default descriptors get their own work_dir: features.h5 /
             # faiss.index are per-model and must not clobber the dinov3 caches.
+            # The checkpoint is part of the key too -- two game4loc checkpoints
+            # (e.g. B3-FT vs cross-area) produce INCOMPATIBLE descriptors, so a
+            # bare "_game4loc" cache would be silently reused with a mismatched
+            # index. Tag by the checkpoint stem to keep them separate.
             backbone_tag = "" if self.backbone == "dinov3" else f"_{self.backbone}"
-            self.work_dir = Path("data/datatest") / f"{self.dataset}_{seq}_z{self.zoom}{source_tag}{backbone_tag}"
+            ckpt_tag = f"_{Path(self.checkpoint).stem}" if self.checkpoint is not None else ""
+            self.work_dir = Path("data/datatest") / f"{self.dataset}_{seq}_z{self.zoom}{source_tag}{backbone_tag}{ckpt_tag}"
         else:
             self.work_dir = Path(self.work_dir)
         self.result_dir = self.work_dir if self.result_dir is None else Path(self.result_dir)

@@ -163,3 +163,5 @@ bu yeni datasetini de kendi haritası üzerinden test etsek yani haritadan kamer
 Sorun veri içeriği mi yoksa yapısal / implementasyon hataları mı anlamış oluruz 
 
 *Datasetin kendi verdiği orthophoto kullanma. Atlas ile kendin o alanı z15 yada uygun zoom seviyesinde indir onu kullan. 
+
+Kapılama nedir? İngilzice karşılığı nedir ? 

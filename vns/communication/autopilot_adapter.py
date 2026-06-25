@@ -25,6 +25,12 @@ from typing import Any, Callable
 
 from .messages import AutopilotCommand
 from .mavlink_messages import build_gps_input
+from .injection_gate import (
+    InjectionDecision,
+    InjectionGateConfig,
+    evaluate_injection,
+    horizontal_uncertainty,
+)
 from ..localization.fusion.measurements import FusedNavigationState
 
 
@@ -60,11 +66,17 @@ class AutopilotAdapter:
         self,
         config: ConnectionConfig | None = None,
         connection_factory: Callable[[ConnectionConfig], Any] | None = None,
+        gate: InjectionGateConfig | None = None,
     ) -> None:
         self.config = config or ConnectionConfig()
         self._connection_factory = connection_factory
+        # Position-quality gate (Faz 4 / M8). Defaults to a conservative,
+        # enabled gate; pass InjectionGateConfig(enabled=False) to opt out.
+        self.gate = gate if gate is not None else InjectionGateConfig()
         self._conn: Any | None = None
         self._sent_count = 0
+        self._blocked_count = 0
+        self._last_decision: InjectionDecision | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -76,6 +88,16 @@ class AutopilotAdapter:
     def sent_count(self) -> int:
         """Number of GPS_INPUT packets successfully handed to the link."""
         return self._sent_count
+
+    @property
+    def blocked_count(self) -> int:
+        """Number of estimates rejected by the injection quality gate (no-send)."""
+        return self._blocked_count
+
+    @property
+    def last_decision(self) -> InjectionDecision | None:
+        """Most recent injection-gate decision (eligible/blocked + reason)."""
+        return self._last_decision
 
     def connect(self) -> "AutopilotAdapter":
         """Open the MAVLink connection. Idempotent: a no-op if already open.
@@ -152,6 +174,24 @@ class AutopilotAdapter:
         if self._conn is None:
             if self.config.raise_if_disconnected:
                 raise RuntimeError("AutopilotAdapter.send called while disconnected")
+            return None
+
+        # Position-quality gate (Faz 4 / M8): never inject an estimate that is
+        # not a committed fix or whose horizontal uncertainty is too large. A
+        # blocked estimate is a *no-send* (safer than a packet the autopilot
+        # might trust). Disconnected sends short-circuit above, unaffected.
+        payload = command.payload
+        decision = evaluate_injection(
+            status=payload.get("status"),
+            horizontal_uncertainty_m=horizontal_uncertainty(
+                payload.get("error_m"),
+                fused_state.uncertainty_m if fused_state is not None else None,
+            ),
+            config=self.gate,
+        )
+        self._last_decision = decision
+        if not decision.eligible:
+            self._blocked_count += 1
             return None
 
         packet = build_gps_input(

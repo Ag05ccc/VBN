@@ -16,7 +16,13 @@ from vns.features.descriptor_factory import build_descriptor_extractor
 
 
 def test_default_dinov3_workdir_unchanged():
-    cfg = DataTestConfig(dataset="uav_visloc", sequence_id="03", zoom=16)
+    # dinov3 (no checkpoint) keeps the bare work_dir. Constructed explicitly
+    # because the DEFAULT descriptor is now game4loc B3-FT, not dinov3.
+    cfg = DataTestConfig(
+        dataset="uav_visloc", sequence_id="03", zoom=16,
+        backbone="dinov3", model="dinov3_vitl16_sat493m",
+        descriptor="vlad", checkpoint=None,
+    )
     assert cfg.work_dir == Path("data/datatest/uav_visloc_03_z16")
 
 
@@ -27,7 +33,9 @@ def test_non_default_backbone_gets_own_workdir():
         model="vit_base_patch16_rope_reg1_gap_256.sbb_in1k",
         checkpoint="data/models/game4loc/ckpt.pth",
     )
-    assert cfg.work_dir == Path("data/datatest/uav_visloc_03_z16_game4loc")
+    # work_dir is keyed by backbone AND checkpoint stem (so two game4loc
+    # checkpoints don't silently share one mismatched index).
+    assert cfg.work_dir == Path("data/datatest/uav_visloc_03_z16_game4loc_ckpt")
 
 
 def test_build_cfg_carries_checkpoint():
@@ -40,8 +48,12 @@ def test_build_cfg_carries_checkpoint():
     assert feats["backbone"] == "game4loc"
     assert feats["checkpoint"] == "data/models/game4loc/ckpt.pth"
 
-    default = DataTestConfig(dataset="uav_visloc", sequence_id="03", zoom=16)
-    assert default.build_cfg((0.0, 1.0, 0.0, 1.0))["features"]["checkpoint"] is None
+    dinov3 = DataTestConfig(
+        dataset="uav_visloc", sequence_id="03", zoom=16,
+        backbone="dinov3", model="dinov3_vitl16_sat493m",
+        descriptor="vlad", checkpoint=None,
+    )
+    assert dinov3.build_cfg((0.0, 1.0, 0.0, 1.0))["features"]["checkpoint"] is None
 
 
 def test_factory_anyloc_fails_loudly_without_vocabulary():
